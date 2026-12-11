@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.6
+
+- Path of Exile 2 1.0: your armour, evasion, energy shield and life are read from the new game version again, so the build-aware room advice stays right.
+- The trial map is found through POEFixer's own game data instead of a fixed place, so a game update no longer hides it; outside a Trial nothing is taken for a trial map unless its rooms are known.
+- Honour, Sacred Water and keys are shown only when the game's resource bar is really found; after a game update that moved it they stay hidden instead of showing wrong numbers. The same holds for the marks on the trial map.
+
 ## 1.0.5
 
 - Built with the current plugin SDK headers (desktop 396: the Well of Souls offers; desktop 395: merchant tab listings and item granted skills). Nothing changes in what the plugin does.

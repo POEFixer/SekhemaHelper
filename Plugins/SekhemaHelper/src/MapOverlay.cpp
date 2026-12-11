@@ -4,6 +4,20 @@
 
 namespace sekhema {
 
+bool LayersMatchFloor(const PluginSDK::Context* ctx, uintptr_t layersC, const SekhemaFloor& floor) {
+    if (!ctx || !layersC) return false;
+    const int layerCount = static_cast<int>(floor.layers.size());
+    if (layerCount <= 0 || ctx->Ui.Read(layersC).ChildCount < layerCount) return false;
+    bool branched = false;
+    for (int li = 0; li < layerCount; ++li) {
+        const uintptr_t layerC = ctx->Ui.GetChildAt(layersC, li);
+        const int rooms = static_cast<int>(floor.layers[static_cast<size_t>(li)].size());
+        if (!layerC || ctx->Ui.Read(layerC).ChildCount < rooms) return false;
+        branched = branched || rooms >= 2;
+    }
+    return branched;
+}
+
 void DrawMapOverlay(const SekhemaFloor& floor, const Settings& s,
                     const PluginSDK::Context* ctx, uintptr_t panel) {
     // structurePresent (not valid): with a rooms-hidden trial the graph exists but
@@ -16,11 +30,12 @@ void DrawMapOverlay(const SekhemaFloor& floor, const Settings& s,
     // (so ComputeScreenRect would otherwise still place frames over the terrain).
     if (!ctx->Ui.IsVisible(panel)) return;
 
-    // CE-verified: layers container = panel -> [0,0,1]; its child[layer].child[room]
-    // is each on-screen room widget.
+    // CE-verified on 0.5: layers container = panel -> [0,0,1]; its
+    // child[layer].child[room] is each on-screen room widget. It must have the
+    // floor's shape (LayersMatchFloor), else nothing is drawn.
     static const int kLayersPath[] = {0, 0, 1};
     uintptr_t layersC = ctx->Ui.FollowPath(panel, kLayersPath, 3);
-    if (!layersC) return;
+    if (!LayersMatchFloor(ctx, layersC, floor)) return;
 
     Theme th = MakeTheme();
     ImDrawList* dl = ImGui::GetForegroundDrawList();

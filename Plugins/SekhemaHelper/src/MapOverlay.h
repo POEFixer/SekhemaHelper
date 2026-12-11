@@ -9,4 +9,10 @@ namespace sekhema {
 // SekhemasTrialMapPanel. No-op where ComputeScreenRect fails (map closed).
 void DrawMapOverlay(const SekhemaFloor& floor, const Settings& s,
                     const PluginSDK::Context* ctx, uintptr_t panel);
+
+// Whether the room-widget container `layersC` has the floor's shape: at least one
+// child per layer, each with at least as many children as that layer has rooms,
+// and some layer with two or more rooms. DrawMapOverlay draws nothing otherwise
+// (a panel whose inner layout moved with a patch must not frame other widgets).
+bool LayersMatchFloor(const PluginSDK::Context* ctx, uintptr_t layersC, const SekhemaFloor& floor);
 }

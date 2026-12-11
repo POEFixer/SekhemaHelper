@@ -327,15 +327,10 @@ private:
 
         bool dbgDetect;
         { std::lock_guard<std::mutex> lk(m_settingsMutex); dbgDetect = m_settings.timerDebugLog; }
-        DetectDiag diag;
-        snap.panel = FindTrialPanel(snap.floor, dbgDetect ? &diag : nullptr);
-        // trialAbsent = structurally NO panel AND the one-shot BFS already stood
-        // down. A rooms-hidden trial is structurePresent (so NOT absent) — the run
-        // tracker must not treat it as "left the trial".
-        snap.trialAbsent = !snap.floor.structurePresent && m_noTrialThisArea;
         // Raw zone id -> Trial floor number (cached per area). Authoritative and
         // relic-proof: works when room content is hidden, so the tracker can
-        // number floors and start the run without any classified room.
+        // number floors and start the run without any classified room. Read
+        // BEFORE the panel search: it gates the structural-only acceptance.
         if (m_areaFloorForCounter != m_lastAreaChange) {
             m_areaFloorForCounter = m_lastAreaChange;
             m_areaIdCache = ctx()->Game.GetAreaId();
@@ -343,6 +338,12 @@ private:
         }
         snap.areaId = m_areaIdCache;
         snap.floorNumArea = m_areaFloorCache;
+        DetectDiag diag;
+        snap.panel = FindTrialPanel(snap.floor, dbgDetect ? &diag : nullptr);
+        // trialAbsent = structurally NO panel AND the one-shot BFS already stood
+        // down. A rooms-hidden trial is structurePresent (so NOT absent) — the run
+        // tracker must not treat it as "left the trial".
+        snap.trialAbsent = !snap.floor.structurePresent && m_noTrialThisArea;
         if (dbgDetect) LogDetect(diag, snap);
         if (!snap.floor.structurePresent) return;
 
@@ -738,14 +739,19 @@ private:
         ctx()->Log.Info(buf);
     }
 
-    // Resolve the trial panel from the top UI root: cached path -> CE-confirmed
-    // {1,84} -> throttled BFS discovery. Accept the fast paths as soon as the
-    // graph resolves STRUCTURALLY (>=2 layers) — NOT requiring any classified
-    // room — so a rooms-hidden trial ("The Burden of Leadership": "Rooms are
-    // unknown on the Trial Map") is detected on FIRST entry instead of standing
-    // the plugin down for the whole floor. Room identities then fill in as they
-    // reveal. The BFS fallback still requires a CLASSIFIED floor: its wide walk
-    // needs the stronger gate to reject coincidental floor-pointer matches.
+    // Resolve the trial panel: cached path -> the host's own panel (the memory
+    // profile's trial panel path, which Main publishes per game build; the
+    // plugin keeps no child index of its own: PoE2 1.0 added GameUI children
+    // and moved the fixed {1,84} this used to try) -> throttled BFS discovery.
+    // A fast path is accepted as soon as the graph resolves STRUCTURALLY
+    // (>=2 layers) — NOT requiring any classified room — so a rooms-hidden trial
+    // ("The Burden of Leadership": "Rooms are unknown on the Trial Map") is
+    // detected on FIRST entry instead of standing the plugin down for the whole
+    // floor; but only inside a Sanctum zone (the zone id): anywhere else an
+    // element must resolve a CLASSIFIED floor, so a stale path that lands on
+    // another element with a coincidental floor-pointer match draws nothing.
+    // The BFS fallback always requires a CLASSIFIED floor: its wide walk needs
+    // the stronger gate.
     uintptr_t FindTrialPanel(SekhemaFloor& outFloor, DetectDiag* diag = nullptr) {
         // Stood down for this area: the one-shot BFS failed AND no structural panel
         // was found, so there is no trial here. Skip until the next area change.
@@ -754,16 +760,18 @@ private:
         uintptr_t root = WalkUpToRoot(ctx()->Ui.GetUiRoot());
         if (!LooksHeap(root)) return 0;
 
-        // Accept a fast path on structural presence alone (>=2 layers).
-        auto tryPath = [&](const int* path, int n, bool cached) -> uintptr_t {
-            uintptr_t panel = ctx()->Ui.FollowPath(root, path, n);
+        // Accept a fast path on structural presence alone (>=2 layers) in a
+        // Sanctum zone, on a classified floor anywhere else.
+        const bool sanctumZone = m_areaFloorCache > 0;
+        auto tryPanel = [&](uintptr_t panel, bool cached) -> uintptr_t {
+            if (!LooksHeap(panel)) return 0;
             SekhemaFloor f = SekhemaReader::Read(panel, ctx());
             if (diag) {
                 diag->node = panel; diag->layers = static_cast<int>(f.layers.size());
                 diag->structPresent = f.structurePresent; diag->valid = f.valid;
                 diag->classified = f.classifiedRooms; diag->viaCached = cached;
             }
-            if (f.structurePresent) {
+            if (f.structurePresent && (sanctumZone || f.valid)) {
                 m_discoverAttempts = 0;
                 outFloor = std::move(f);
                 if (diag) diag->accepted = true;
@@ -773,15 +781,14 @@ private:
         };
 
         if (!m_cachedPath.empty())
-            if (uintptr_t p = tryPath(m_cachedPath.data(), static_cast<int>(m_cachedPath.size()), true))
+            if (uintptr_t p = tryPanel(ctx()->Ui.FollowPath(root, m_cachedPath.data(),
+                                                            static_cast<int>(m_cachedPath.size())), true))
                 return p;
 
-        // CE-confirmed primary path (top root -> child[1] -> child[84] = panel).
-        static const int kPrimary[] = {1, 84};
-        if (uintptr_t p = tryPath(kPrimary, 2, false)) {
-            m_cachedPath.assign(kPrimary, kPrimary + 2);
+        // The host's panel (0 on a host without it, under a controller, or when
+        // the profile's path does not reach an element with a floor pointer).
+        if (uintptr_t p = tryPanel(ctx()->Sekhema.GetPanel(), false))
             return p;
-        }
 
         // Fast paths did not resolve a structural graph. The fallback BFS walks
         // the whole game UI tree — run it at most ONCE per area, after a short
@@ -816,6 +823,6 @@ extern "C" PLUGIN_API void               DestroyPlugin(PluginSDK::Plugin* p) { d
 POEFIXER_PLUGIN_INFO(
     "SekhemaHelper",
     "Sekhema Helper",
-    "1.0.5",
+    "1.0.6",
     "POEFixer",
     "Trial of the Sekhemas helper: scores every room, recommends the best route to the boss and marks it on the in-game map.")
