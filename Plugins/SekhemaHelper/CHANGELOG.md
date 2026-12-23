@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.7
+
+- Path of Exile 2 patch 1.0.1: the Queen of the Forest body armour (movement speed from evasion) is recognised again, so the build-aware room advice stays right for such a character.
+
 ## 1.0.6
 
 - Path of Exile 2 1.0: your armour, evasion, energy shield and life are read from the new game version again, so the build-aware room advice stays right.
