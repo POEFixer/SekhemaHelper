@@ -1,16 +1,15 @@
 // SekhemaHelper — Trial of the Sekhemas helper (SDK v6).
 //
-// Threading model (perf rework 2026-07-02): ALL heavy reads — FloorData walk +
-// classification, entity scan, room-region flood, crystal-route planning —
-// run on the plugin's own background worker at ~7 Hz and publish an immutable
-// TickSnapshot. DrawUI (render thread) only consumes the newest snapshot,
-// ticks the run tracker on it, and draws — the per-frame render cost is
-// microseconds (perf capture showed 13-18 ms p99 render spikes when this work
-// lived in DrawUI). Bridge calls are thread-safe (SEH-wrapped RPM / host
-// snapshot copies); ImGui stays render-only.
+// Threads: the heavy reads (floor graph, entity scan, room region, crystal route) run on the
+// plugin's own worker about 7 times a second, which publishes a TickSnapshot; done in DrawUI
+// they cost 13-18 ms at p99. DrawUI (render thread) copies the newest snapshot, runs the run
+// tracker and the database on it and draws; per frame it still asks the host for the room
+// widgets' rectangles and the map projection of every route point and marker. SDK calls are
+// safe from both threads; ImGui, the tracker and SQLite belong to the render thread.
 #include "../../../POEFixer/plugin_sdk/PluginSDK.h"
 #include "lang_en.generated.h"   // the embedded English: once per DLL, after PluginSDK.h (Text.h)
 #include "Settings.h"
+#include "SettingsFile.h"
 #include "Engine.h"
 #include "RoomClassifier.h"
 #include "SekhemaModel.h"
@@ -22,9 +21,12 @@
 #include "LargeMapMarkers.h"
 #include "RunTracker.h"
 #include "RunDatabase.h"
+#include "TrialClock.h"
 #include "TimerOverlay.h"
 #include "SettingsUI.h"
+#include "HotkeyEdge.h"
 #include "AfflictionIcons.h"
+#include "../../../POEFixer/plugin_sdk/PluginUi.h"
 #include <imgui.h>
 #include <Windows.h>
 #include <algorithm>
@@ -32,6 +34,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <mutex>
 #include <queue>
 #include <string>
@@ -47,24 +50,32 @@ static constexpr uintptr_t kHeapLo = 0x10000000000ull;
 static constexpr uintptr_t kHeapHi = 0x7FF000000000ull;
 static bool LooksHeap(uintptr_t a) { return a >= kHeapLo && a < kHeapHi; }
 
-// Wall-clock epoch ms — the tracker/DB timestamp base (system_clock, not ticks,
-// so history rows carry real dates).
-static uint64_t NowMs() {
+// Epoch ms: the real time a run starts at.
+static uint64_t WallMs() {
     using namespace std::chrono;
     return static_cast<uint64_t>(
         duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count());
 }
 
-static std::string NarrowStr(const std::wstring& w) {
-    std::string s; s.reserve(w.size());
-    for (wchar_t c : w) s.push_back(c < 0x80 ? static_cast<char>(c) : '?');
-    return s;
+static uint64_t SteadyMs() {
+    using namespace std::chrono;
+    return static_cast<uint64_t>(
+        duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
 }
 
-// Trial floor number (1..4) from the raw WorldArea id ("Sanctum_1",
-// "Sanctum_2_Foyer_1"...) — the authoritative, relic-proof floor source
-// (available even when "The Burden of Leadership" hides all room content).
-// 0 if not a Sanctum zone / unparseable.
+static std::string WideToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    const int size = static_cast<int>(w.size());
+    const int n = ::WideCharToMultiByte(CP_UTF8, 0, w.data(), size, nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out(static_cast<size_t>(n), '\0');
+    ::WideCharToMultiByte(CP_UTF8, 0, w.data(), size, out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+// Trial floor number (1..4) from the raw WorldArea id ("Sanctum_1", "Sanctum_2_Foyer_1"...),
+// 0 for any other zone. The authoritative floor source: it is there even when the relic "The
+// Burden of Leadership" hides all room content, and with it the tileset.
 static int ParseFloorFromAreaId(const std::string& id) {
     size_t p = id.find("Sanctum_");
     if (p == std::string::npos) return 0;
@@ -74,18 +85,16 @@ static int ParseFloorFromAreaId(const std::string& id) {
     return (any && n >= 1 && n <= 4) ? n : 0;
 }
 
-// Floor tileset name from its number (inverse of FloorNumFromTileset) — labels
-// the floor when the tileset itself is hidden with the room content.
+// Inverse of FloorNumFromTileset: names the floor while the tileset itself is hidden.
 static const char* FloorNameFromNum(int n) {
     return (n >= 1 && n <= 4) ? kFloorTilesets[n - 1] : "";
 }
 
-// One worker iteration's published state. The render thread copies it once per
-// new sequence number and draws from its own copy every frame.
+// What one worker pass publishes.
 struct TickSnapshot {
     uint64_t seq = 0;
-    uint64_t nowMs = 0;
     bool     inGame = false;
+    bool     paused = false;       // the game's pause menu is open (read in a trial only)
     uint64_t areaChangeCounter = 0;
     bool     trialAbsent = false;
     SekhemaFloor     floor;
@@ -110,18 +119,33 @@ public:
     void OnEnable(bool /*isGameAttached*/) override {
         if (ctx()->ImGuiContext)
             ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
-        m_settings.Load(DirectoryPath());
+        switch (m_settingsFile.Load(m_settings, DirectoryPath())) {
+        case SettingsFile::Result::Corrupt:
+            ctx()->Log.Warn("SekhemaHelper: config/settings.json is damaged; the default settings are used. "
+                            "It stays as it is until you change a setting, and is copied to "
+                            "config/settings.json.corrupt before that.");
+            break;
+        case SettingsFile::Result::Unreadable:
+            ctx()->Log.Warn("SekhemaHelper: config/settings.json cannot be opened (another program may use it); "
+                            "the default settings are used until it can be read.");
+            break;
+        default:
+            break;
+        }
         if (m_db.Open(DirectoryPath()))
-            m_db.CloseDanglingRuns();   // crash/restart leftovers -> abandoned
+            m_db.CloseDanglingRuns();   // what a crash left open
         else
             ctx()->Log.Warn("SekhemaHelper: run history DB failed to open");
+        m_hist.dirty = true;
+        ResetWorkerState();
         StartWorker();
         ctx()->Log.Info("SekhemaHelper enabled");
     }
 
     void OnDisable() override {
         StopWorker();
-        m_settings.Save(DirectoryPath());
+        SaveSettings();
+        EndRecording();
         m_db.Close();
         m_icons.ReleaseAll();
         ctx()->Log.Info("SekhemaHelper disabled");
@@ -133,24 +157,26 @@ public:
             ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
         std::lock_guard<std::mutex> lk(m_settingsMutex);   // worker copies the profile
         m_icons.SetSources(ctx()->D3DDevice, DirectoryPath());
-        DrawSettingsPanel(m_settings, &m_db, &m_hist, &m_icons);
+        DrawSettingsPanel(m_settings, &m_db, &m_hist, &m_icons, m_runId);
     }
-    void SaveSettings() override { m_settings.Save(DirectoryPath()); }
+    void SaveSettings() override {
+        std::lock_guard<std::mutex> lk(m_settingsMutex);   // an unreadable file may be read now
+        const bool saved = m_settingsFile.Save(m_settings, DirectoryPath());
+        if (!saved && !m_saveFailed)
+            ctx()->Log.Warn("SekhemaHelper: config/settings.json could not be written; it is tried again at the next save.");
+        m_saveFailed = !saved;
+    }
 
     void DrawUI() override {
         if (ctx()->ImGuiContext)
             ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
 
-        // Hotkey toggle (rising-edge), only when the game window is foreground.
-        if (ctx()->Game.IsForeground() && m_settings.toggleVk) {
-            bool down = (GetAsyncKeyState(m_settings.toggleVk) & 0x8000) != 0;
-            if (down && !m_hotkeyDown) m_settings.dashboardVisible = !m_settings.dashboardVisible;
-            m_hotkeyDown = down;
-        }
+        // The show/hide hotkey, only while the game (or the program's menu) is in front.
+        const int vk = m_settings.toggleVk;
+        const bool down = vk != 0 && (GetAsyncKeyState(vk) & 0x8000) != 0;
+        if (m_hotkey.Pressed(vk, down, PluginUi::IsCapturingHotkey()) && ctx()->Game.IsForeground())
+            m_settings.dashboardVisible = !m_settings.dashboardVisible;
 
-        // Consume the newest worker snapshot (copy is small: one floor graph +
-        // a few marker vectors, at ~7 Hz). Tracker/DB run on the render thread
-        // against the copy, so sqlite and ImGui stay single-threaded.
         bool fresh = false;
         {
             std::lock_guard<std::mutex> lk(m_snapMutex);
@@ -160,16 +186,14 @@ public:
                 fresh = true;
             }
         }
-        // Pause-aware trial clock: the game leaves InGameState while the pause /
-        // ESC menu is open (and during loads), and the Sekhema timers must hold
-        // then. Accumulate paused wall-time and subtract it, so run/floor/room
-        // durations exclude pauses and the overlay freezes instead of ticking on.
-        const uint64_t rawNow = NowMs();
-        const bool paused = !ctx()->Game.IsInGame();
-        if (m_lastRawNowMs != 0 && paused && rawNow > m_lastRawNowMs)
-            m_pausedAccumMs += rawNow - m_lastRawNowMs;
-        m_lastRawNowMs = rawNow;
-        const uint64_t nowMs = rawNow - m_pausedAccumMs;
+        // The timers hold while the game is paused. With a controller the pause menu is a game
+        // state of its own (not in game); with mouse and keyboard it is a panel over the running
+        // game, which only the worker's snapshot tells.
+        const bool paused = !ctx()->Game.IsInGame() || (m_view.inGame && m_view.paused);
+        m_clock.Tick(SteadyMs(), paused);
+        // Until a run starts the clock is the real time, so the run is stored with its real date.
+        if (fresh && !m_tracker.InTrial() && m_view.floor.structurePresent) m_clock.Restart(WallMs());
+        const uint64_t nowMs = m_clock.Now();
 
         if (fresh) {
             m_floor = m_view.floor;
@@ -184,10 +208,9 @@ public:
             DrawMapOverlay(m_floor, m_settings, ctx(), m_panel);
             DrawLargeMapMarkers(m_ents, m_route, m_settings, ctx());
         }
-        // The dashboard window is Sekhema-only: outside a live trial (no floor
-        // structure AND not a Sanctum_N zone) it must not exist at all — not
-        // even as a "Trial not detected" stub. On trial entry the auto-show
-        // option re-opens it once (the F6 toggle still rules mid-trial).
+        // Outside a trial (no floor structure and no Sanctum_N zone) the dashboard must not
+        // exist at all, not even as a stub. On trial entry the auto-show option opens it once;
+        // mid-trial the hotkey rules.
         const bool inTrial = m_floor.structurePresent || m_view.floorNumArea > 0;
         if (inTrial && !m_wasInTrial && m_settings.dashboardAutoShow)
             m_settings.dashboardVisible = true;
@@ -197,44 +220,46 @@ public:
         const bool hadTimers = m_settings.timerOverlayEnabled;
         if (inTrial)
             DrawDashboard(ctx()->Overlay, m_floor, m_res, m_settings);
-        DrawTimerOverlay(ctx()->Overlay, m_tracker.GetOverlay(), m_settings, nowMs);
+        // Frozen during a pause and on a loading screen, gone once the player has left the game.
+        const PluginSDK::GameState state = ctx()->Game.GetState();
+        if (ctx()->Game.IsAttached() &&
+            (state == PluginSDK::GameState::InGame || state == PluginSDK::GameState::Escape ||
+             state == PluginSDK::GameState::AreaLoading))
+            DrawTimerOverlay(ctx()->Overlay, m_tracker.GetOverlay(), m_settings, nowMs);
         // A window's title-bar X or gear menu (Close) turned its switch off: save it.
         if ((hadDashboard && !m_settings.dashboardVisible) || (hadTimers && !m_settings.timerOverlayEnabled))
             SaveSettings();
     }
 
 private:
-    // ── shared state ─────────────────────────────────────────────────────────
     Settings         m_settings;
-    std::mutex       m_settingsMutex;     // guards profile edits vs the worker's copy
-    bool             m_hotkeyDown = false;
+    SettingsFile     m_settingsFile;
+    bool             m_saveFailed = false;   // told once in the log
+    std::mutex       m_settingsMutex;     // the settings tab's edits vs the worker's copies
+    HotkeyEdge       m_hotkey;
     bool             m_wasInTrial = false;   // dashboard auto-show rising edge
 
-    // Detection diagnostics (TEMPORARY; gated by the debug-log toggle). Records
-    // what the fast-path probe resolved so the cause is visible from a log: on
-    // the FIRST entry to a rooms-hidden trial ("The Burden of Leadership"),
-    // {1,84} should resolve struct=1 valid=0 classified=0 with a real layer
-    // shape; as you enter the first room classified/valid tick up. Also reveals
-    // any false-positive structural match in a non-trial area.
+    // What this tick's panel lookup resolved, for the [SekhemaDetect] line of the debug log. A
+    // trial with hidden rooms reads struct=1 valid=0 classified=0 with a real layer shape until
+    // rooms reveal.
     struct DetectDiag {
-        uintptr_t node = 0;      // node reached via the accepted / last-tried path
-        int  layers = 0;         // resolved layer count at that node
+        uintptr_t node = 0;      // the accepted or last tried panel
+        int  layers = 0;
         bool structPresent = false, valid = false;
         int  classified = 0;
         bool accepted = false, viaCached = false;
     };
-    uint64_t m_lastDetectSig = ~0ull;
-    uint64_t m_lastDetectLogMs = 0;   // heartbeat: also log unchanged state every few s
+    uint64_t m_lastDetectSig = ~0ull; // the state last logged (LogDetect, worker only)
+    uint64_t m_lastDetectLogMs = 0;
 
     std::mutex   m_snapMutex;
     TickSnapshot m_snap;                  // latest published (worker -> render)
     uint64_t     m_snapSeq = 0;           // worker-side counter
 
-    // ── render-thread state ──────────────────────────────────────────────────
-    TickSnapshot     m_view;              // last consumed snapshot (render copy)
+    // Render thread only, down to m_dbgBossAlive.
+    TickSnapshot     m_view;              // last consumed snapshot
     uint64_t         m_lastConsumedSeq = 0;
-    uint64_t         m_pausedAccumMs = 0;   // accumulated paused wall-time (render-thread)
-    uint64_t         m_lastRawNowMs = 0;    // previous frame's raw NowMs() (pause delta base)
+    TrialClock       m_clock;
     SekhemaFloor     m_floor;
     SekhemaResources m_res;
     TrialEntities    m_ents;
@@ -244,42 +269,49 @@ private:
     RunTracker  m_tracker;
     RunDatabase m_db;
     HistoryUIState m_hist;
-    AfflictionIcons m_icons;    // Profiles-tab curse icons (render-thread only)
+    AfflictionIcons m_icons;
     int64_t     m_runId = -1, m_floorId = -1, m_roomId = -1;
     std::unordered_map<uint32_t, bool> m_dbgDoorState, m_dbgBossAlive;   // change-only debug dumps
 
-    // Player position at the current room's start (written on render from
-    // tracker events, read on the worker for exit-door disambiguation).
+    // Player position at the current room's start: stored by the render thread from tracker
+    // events, read by the worker to tell the room's exit door from its entry.
     std::atomic<int> m_roomEntryGX{0}, m_roomEntryGY{0};
 
-    // ── worker thread + its private state (touched only by WorkerLoop) ───────
     std::thread       m_worker;
     std::atomic<bool> m_running{false};
     static constexpr DWORD kReadIntervalMs = 150;
-    static constexpr float kScanRadiusRaw = 1200.0f;   // wide pre-filter; region does the real cut
+    static constexpr float kScanRadiusRaw = 1200.0f;   // grid cells; a wide pre-filter, the region does the real cut
 
-    std::vector<int> m_cachedPath;        // discovered panel index path
-    uint64_t m_lastAreaChange = 0;
-    int      m_discoverAttempts = 0;
-    bool     m_noTrialThisArea = false;
-    static constexpr int kBfsAttemptAt = 6;
+    // Worker only, down to m_areaFloorCache (ResetWorkerState runs before the worker starts).
+    std::vector<int> m_cachedPath;        // panel index path a search found
+    uint64_t m_lastAreaChange = ~0ull;
+    int      m_discoverAttempts = 0;      // readable ticks without a panel
+    int      m_searches = 0;              // tree searches since the panel was last there
+    uint64_t m_nextSearchMs = 0;
+    bool     m_noTrialThisArea = false;   // no panel here: not looked for until the area changes
+    static constexpr int kSearchAfterAttempts = 6;
+
+    ResourceBarMemo m_resourceBar;
 
     std::vector<GridPoint> m_exitPedestals;
     uint64_t m_pedestalsForArea = ~0ull;
     int m_lastRouteTermState = -1;
 
+    struct KnownDoor { GridPoint at; bool open = false; };
+    std::map<uint32_t, KnownDoor> m_doors;   // by entity id, so their order never changes
+    uint64_t m_doorsForArea = ~0ull;
+
     RoomRegion m_region;
+    const void* m_regionGrid = nullptr;   // the grid it was built from (its identity only)
     uint64_t m_regionForArea = ~0ull, m_regionSealSig = 0, m_regionBuildCount = 0;
     int m_regionAnchorX = 0, m_regionAnchorY = 0;
+    RoutePlanner m_planner;               // keeps each crystal's walk distances between plans
     CrystalRoute m_workerRoute;           // route cache (worker-side)
     uint64_t m_routeSig = 0;
     int m_routeAnchorX = 0, m_routeAnchorY = 0;
 
-    int      m_areaLevelCache = 0;
-    uint64_t m_areaLevelForCounter = ~0ull;
-    int      m_areaFloorCache = 0;         // Trial floor parsed from the zone id (cached per area)
-    uint64_t m_areaFloorForCounter = ~0ull;
-    std::string m_areaIdCache;
+    std::string m_areaIdCache;             // the area's zone id, "" while it could not be read
+    int      m_areaFloorCache = 0;         // Trial floor parsed from it
 
     void StartWorker() {
         if (m_running.exchange(true)) return;
@@ -288,6 +320,28 @@ private:
     void StopWorker() {
         if (!m_running.exchange(false)) return;
         if (m_worker.joinable()) m_worker.join();
+    }
+
+    // Before the worker starts: what an earlier run of it decided is void.
+    void ResetWorkerState() {
+        m_cachedPath.clear();
+        m_lastAreaChange = ~0ull;
+        m_areaIdCache.clear();
+        m_areaFloorCache = 0;
+        ResetDiscovery();
+    }
+
+    void ResetDiscovery() {
+        m_discoverAttempts = 0;
+        m_searches = 0;
+        m_nextSearchMs = 0;
+        m_noTrialThisArea = false;
+    }
+
+    // The zone id is known and names no trial zone (the trial's are Sanctum_1..4 and
+    // Sanctum_N_Foyer_K).
+    bool InOtherZone() const {
+        return !m_areaIdCache.empty() && m_areaIdCache.find("Sanctum_") == std::string::npos;
     }
 
     void WorkerLoop() {
@@ -310,9 +364,7 @@ private:
         }
     }
 
-    // One full read pass — everything the render thread used to do per tick.
     void BuildSnapshot(TickSnapshot& snap) {
-        snap.nowMs = NowMs();
         if (!ctx() || !ctx()->Game.IsAttached() || !ctx()->Game.IsInGame())
             return;                        // inGame=false: tracker freezes
         snap.inGame = true;
@@ -320,35 +372,44 @@ private:
         uint64_t ac = ctx()->Game.GetAreaChangeCounter();
         if (ac != m_lastAreaChange) {
             m_lastAreaChange = ac;
-            m_discoverAttempts = 0;
-            m_noTrialThisArea = false;
+            m_areaIdCache.clear();
+            m_areaFloorCache = 0;
+            ResetDiscovery();
         }
         snap.areaChangeCounter = m_lastAreaChange;
 
         bool dbgDetect;
         { std::lock_guard<std::mutex> lk(m_settingsMutex); dbgDetect = m_settings.timerDebugLog; }
-        // Raw zone id -> Trial floor number (cached per area). Authoritative and
-        // relic-proof: works when room content is hidden, so the tracker can
-        // number floors and start the run without any classified room. Read
-        // BEFORE the panel search: it gates the structural-only acceptance.
-        if (m_areaFloorForCounter != m_lastAreaChange) {
-            m_areaFloorForCounter = m_lastAreaChange;
+        // The zone id comes before the panel search: only in a Sanctum zone is a floor without
+        // known rooms accepted. The id can be empty for a moment after a zone change (always on
+        // an older host): asked again until it is there, and what was decided without it is void.
+        if (m_areaIdCache.empty()) {
             m_areaIdCache = ctx()->Game.GetAreaId();
-            m_areaFloorCache = ParseFloorFromAreaId(m_areaIdCache);
+            if (!m_areaIdCache.empty()) {
+                m_areaFloorCache = ParseFloorFromAreaId(m_areaIdCache);
+                ResetDiscovery();
+            }
         }
         snap.areaId = m_areaIdCache;
         snap.floorNumArea = m_areaFloorCache;
         DetectDiag diag;
         snap.panel = FindTrialPanel(snap.floor, dbgDetect ? &diag : nullptr);
-        // trialAbsent = structurally NO panel AND the one-shot BFS already stood
-        // down. A rooms-hidden trial is structurePresent (so NOT absent) — the run
-        // tracker must not treat it as "left the trial".
-        snap.trialAbsent = !snap.floor.structurePresent && m_noTrialThisArea;
+        // Out of the trial: in a zone that is none of its zones, or, without a zone id, when
+        // the search found no panel. Never in a trial zone: a panel that cannot be read for a
+        // while there must not end the run.
+        snap.trialAbsent = !snap.floor.structurePresent && (InOtherZone() || m_noTrialThisArea);
         if (dbgDetect) LogDetect(diag, snap);
+        if (!snap.floor.structurePresent && snap.floorNumArea == 0) return;
+
+        // In a trial one host snapshot serves the pause flag, the player, the area level and the
+        // entity scan. While only the zone tells the trial, its plain values are enough: the
+        // filter (a type no trial has) keeps the entity copy empty.
+        using PluginSDK::EntityType;
+        const PluginSDK::Snapshot game = snap.floor.structurePresent
+            ? ctx()->Game.GetSnapshot() : ctx()->Game.GetSnapshot(EntityType::DeliriumSpawner);
+        snap.paused = game.IsPaused;
         if (!snap.floor.structurePresent) return;
 
-        // Settings the worker needs, copied under the lock (profile edits
-        // reallocate vectors on the render thread).
         WeightProfile prof;
         bool haveProf = false, dbgLog = false;
         {
@@ -357,52 +418,67 @@ private:
             dbgLog = m_settings.timerDebugLog;
         }
 
-        snap.res = ReadResources(ctx(), snap.panel);
-        PlayerDefenses def = ReadDefenses(ctx());
+        snap.res = ReadResources(ctx(), m_resourceBar, GetTickCount64());
+        const PluginSDK::Entity& pl = game.Player;
         if (haveProf && snap.floor.valid)   // best-path/risk advice needs known room content
-            Evaluate(snap.floor, prof, def, snap.res);
+            Evaluate(snap.floor, prof, ReadDefenses(ctx(), pl), snap.res);
 
-        PluginSDK::Entity pl = ctx()->Entities.GetPlayer();
         snap.pgx = static_cast<int>(pl.GridPositionX);
         snap.pgy = static_cast<int>(pl.GridPositionY);
         snap.playerHp = (pl.MaxHP > 0) ? pl.CurrentHP : -1;
-        snap.charName = NarrowStr(pl.PlayerName);
+        snap.charName = WideToUtf8(pl.PlayerName);
         snap.panelVisible = snap.panel != 0 && ctx()->Ui.IsVisible(snap.panel);
-        if (m_areaLevelForCounter != m_lastAreaChange) {
-            m_areaLevelForCounter = m_lastAreaChange;
-            m_areaLevelCache = ctx()->Game.GetSnapshot().CurrentAreaLevel;
-        }
-        snap.areaLevel = m_areaLevelCache;
+        snap.areaLevel = game.CurrentAreaLevel;
 
         const int floorNum = snap.floorNumArea ? snap.floorNumArea
                                                : FloorNumFromTileset(snap.floor.floorTileset);
-        snap.ents = ScanTrialEntities(ctx(), pl.GridPositionX, pl.GridPositionY,
+        snap.ents = ScanTrialEntities(ctx(), game.Entities, pl.GridPositionX, pl.GridPositionY,
                                       kScanRadiusRaw, floorNum);
 
-        // Auto room bounds (cached): flood-fill from the player with every
-        // CLOSED door sealed. Rebuilt on area/door changes or >24-cell drift.
-        uint64_t sealSig = 1469598103934665603ull;   // FNV offset
-        for (const auto& d : snap.ents.doors) {
-            uint64_t v = (static_cast<uint64_t>(d.entityId) << 1) | (d.open ? 1u : 0u);
-            sealSig ^= v; sealSig *= 1099511628211ull;
+        // Every door seen in this area with its last known state: a state that cannot be read
+        // for a moment is no closed door, and a door stays where it was when its entity leaves
+        // the list (they are only there near the player). One never read counts as closed.
+        if (m_doorsForArea != m_lastAreaChange) {
+            m_doorsForArea = m_lastAreaChange;
+            m_doors.clear();
         }
-        const bool regionStale = !m_region.valid ||
-            m_regionForArea != m_lastAreaChange ||
-            m_regionSealSig != sealSig ||
-            (std::max)(std::abs(snap.pgx - m_regionAnchorX),
-                       std::abs(snap.pgy - m_regionAnchorY)) > 24;
+        for (auto& d : snap.ents.doors) {
+            KnownDoor& door = m_doors[d.entityId];
+            door.at = { static_cast<int>(d.gridX), static_cast<int>(d.gridY) };
+            if (d.known) door.open = d.open;
+            else d.open = door.open;
+        }
+
+        // The room region is kept: built again on an area or door change, and after a move of
+        // more than 24 cells when that would give another room or the area's grid was replaced.
+        uint64_t sealSig = 1469598103934665603ull;   // FNV offset
+        const auto fold = [&sealSig](uint64_t v) { sealSig ^= v; sealSig *= 1099511628211ull; };
+        for (const auto& [id, door] : m_doors) {
+            fold((static_cast<uint64_t>(id) << 1) | (door.open ? 1u : 0u));
+            fold((static_cast<uint64_t>(static_cast<uint32_t>(door.at.x)) << 32) | static_cast<uint32_t>(door.at.y));
+        }
+        bool regionStale = !m_region.valid ||
+            m_regionForArea != m_lastAreaChange || m_regionSealSig != sealSig;
+        if (!regionStale && (std::max)(std::abs(snap.pgx - m_regionAnchorX),
+                                       std::abs(snap.pgy - m_regionAnchorY)) > 24) {
+            if (m_region.Holds(pl.GridPositionX, pl.GridPositionY) &&
+                ctx()->Terrain.GetWalkableGrid().Data() == m_regionGrid) {
+                m_regionAnchorX = snap.pgx; m_regionAnchorY = snap.pgy;
+            } else {
+                regionStale = true;
+            }
+        }
         if (regionStale) {
             PluginSDK::WalkableGridHandle wg = ctx()->Terrain.GetWalkableGrid();
             if (wg.Valid()) {
                 std::vector<DoorSeal> seals;
-                seals.reserve(snap.ents.doors.size());
-                for (const auto& d : snap.ents.doors)
-                    seals.push_back({ { static_cast<int>(d.gridX),
-                                        static_cast<int>(d.gridY) }, !d.open });
+                seals.reserve(m_doors.size());
+                for (const auto& [id, door] : m_doors) seals.push_back({ door.at, !door.open });
                 m_region = BuildRoomRegion(wg.Data(), wg.Width(), wg.Height(),
                                            wg.SizeBytes(),
                                            pl.GridPositionX, pl.GridPositionY,
                                            seals, 3, 600);
+                m_regionGrid = wg.Data();
                 m_regionForArea = m_lastAreaChange;
                 m_regionSealSig = sealSig;
                 m_regionAnchorX = snap.pgx; m_regionAnchorY = snap.pgy;
@@ -422,8 +498,8 @@ private:
         }
 
         if (!snap.ents.crystals.empty()) {
-            // Route cache: full re-plan only when crystals/doors/region change
-            // or the player moved enough to visibly date the first leg.
+            // A new plan only when crystals, doors or region change, or the player moved enough
+            // to visibly date the first leg.
             uint64_t routeSig = 1469598103934665603ull;
             for (const auto& c : snap.ents.crystals) {
                 routeSig ^= c.entityId; routeSig *= 1099511628211ull;
@@ -440,13 +516,12 @@ private:
                 if (m_pedestalsForArea != m_lastAreaChange) {
                     m_pedestalsForArea = m_lastAreaChange;
                     m_exitPedestals.clear();
-                    constexpr int kTileCenter = 11;   // tgt anchors at the 23x23 tile's corner
+                    constexpr int kTileCenter = 11;   // a tgt location is its 23x23 tile's corner
                     ctx()->Terrain.EnumerateTgtLocations(
                         [&](const PluginSDK::TgtLocation& t) -> bool {
-                            // Exit pedestals vary per floor tileset:
-                            // .../KethAscendancy/pedestal_01, .../Level_4/Features/
-                            // Pedestal_01, .../Level_1/feature/pedestal_02 — match
-                            // the family loosely.
+                            // The path varies per floor (.../KethAscendancy/pedestal_01,
+                            // .../Level_4/Features/Pedestal_01, .../Level_1/feature/pedestal_02):
+                            // matched loosely.
                             std::string lp = LowerCopy(t.Path);
                             if (lp.find("kethascendancy") != std::string::npos &&
                                 lp.find("pedestal_") != std::string::npos)
@@ -469,8 +544,10 @@ private:
                     }
                 }
 
-                m_workerRoute = ComputeCrystalRoute(snap.ents.crystals, snap.ents.doors,
-                                                    m_exitPedestals, m_region,
+                const PluginSDK::HeightGridHandle heights = ctx()->Terrain.GetHeightGrid();
+                m_workerRoute = ComputeCrystalRoute(m_planner, snap.ents.crystals, snap.ents.doors,
+                                                    m_exitPedestals, m_region, m_regionBuildCount,
+                                                    { heights.Data(), heights.Width(), heights.Height() },
                                                     snap.pgx, snap.pgy,
                                                     m_roomEntryGX.load(std::memory_order_relaxed),
                                                     m_roomEntryGY.load(std::memory_order_relaxed));
@@ -482,7 +559,7 @@ private:
                     snprintf(buf, sizeof(buf),
                              "[SekhemaRoute] terminal=%s at %d,%d walkable=%d stops=%zu",
                              m_workerRoute.hasDoor ? "yes" : "NO",
-                             m_workerRoute.doorPoint.x, m_workerRoute.doorPoint.y,
+                             m_workerRoute.doorPoint.at.x, m_workerRoute.doorPoint.at.y,
                              m_workerRoute.walkable ? 1 : 0, m_workerRoute.stops.size());
                     ctx()->Log.Info(buf);
                 }
@@ -492,25 +569,21 @@ private:
         } else {
             m_workerRoute = CrystalRoute{};
             m_routeSig = 0;
+            m_planner.Clear();
         }
     }
 
-    // ── tracker (render thread, driven by consumed snapshots) ────────────────
     void TickRunTracker(const TickSnapshot& s, uint64_t nowMs) {
         TrackerInput tin;
-        tin.nowMs = nowMs;   // pause-adjusted trial clock (frozen while paused; see DrawUI)
+        tin.nowMs = nowMs;   // the trial clock: it holds while the game is paused
         tin.inGame = s.inGame;
         tin.areaChangeCounter = s.areaChangeCounter;
-        // Engage the tracker on a structurally-resolved floor (>=2 layers), NOT
-        // on classified content — so a rooms-hidden trial ("The Burden of
-        // Leadership") still tracks run/floor/room timers (room labels show "?"
-        // until/unless they reveal). The room FLOW is driven by choices/counter +
-        // door/boss entities, which are all structural (no classification needed).
+        // The structure is enough, not `valid`: a trial with hidden rooms is timed too (its rooms
+        // are labelled "?" until they reveal), because the room flow follows choices, doors and
+        // bosses, never room contents.
         tin.floorValid = s.floor.structurePresent;
         tin.trialAbsent = s.inGame && s.trialAbsent;
         if (s.floor.structurePresent) {
-            // Floor number: the raw zone id is authoritative and relic-proof;
-            // fall back to the tileset (classified rooms) if the id didn't parse.
             tin.floorNum   = s.floorNumArea ? s.floorNumArea
                                             : FloorNumFromTileset(s.floor.floorTileset);
             tin.floorName  = !s.floor.floorTileset.empty()
@@ -531,9 +604,8 @@ private:
                 if (node) {
                     tin.rooms[l] = { node->roomType, node->affliction, node->reward };
                 } else if (!L.empty()) {
-                    // Identity not committed yet (the floor's first room commits
-                    // late): when every candidate on the layer shares one type,
-                    // show it provisionally; the commit relabels with the rest.
+                    // Not committed yet (the floor's first room commits late): a type that every
+                    // candidate of the layer shares is shown until the commit relabels the room.
                     const std::string& t0 = L[0].roomType;
                     bool same = !t0.empty();
                     for (const auto& r : L)
@@ -541,20 +613,23 @@ private:
                     if (same) tin.rooms[l].type = t0;
                 }
             }
-            if (s.res.valid) tin.honour = s.res.honourCurrent;
+            if (s.res.valid && s.res.honourMax > 0) tin.honour = s.res.honourCurrent;
             tin.panelVisible = s.panelVisible;
             tin.playerHp = s.playerHp;
+            tin.playerX = static_cast<float>(s.pgx);
+            tin.playerY = static_cast<float>(s.pgy);
             tin.charName = s.charName;
             tin.areaLevel = s.areaLevel;
             tin.doors.reserve(s.ents.doors.size());
             for (const auto& d : s.ents.doors)
-                tin.doors.push_back({ d.entityId, d.kind, d.open });
+                if (d.known) tin.doors.push_back({ d.entityId, d.kind, d.open });
             tin.bosses.reserve(s.ents.bosses.size());
             for (const auto& b : s.ents.bosses)
-                tin.bosses.push_back({ b.entityId, b.alive });
-            // Door/boss state dumps: only on CHANGE (per-tick Info would flood).
+                tin.bosses.push_back({ b.entityId, b.alive, b.gridX, b.gridY });
+            // Logged on a change only: a line per tick would flood the log.
             if (m_settings.timerDebugLog) {
                 for (const auto& d : s.ents.doors) {
+                    if (!d.known) continue;
                     auto it = m_dbgDoorState.find(d.entityId);
                     if (it != m_dbgDoorState.end() && it->second == d.open) continue;
                     m_dbgDoorState[d.entityId] = d.open;
@@ -582,8 +657,35 @@ private:
                 m_roomEntryGX.store(s.pgx, std::memory_order_relaxed);
                 m_roomEntryGY.store(s.pgy, std::memory_order_relaxed);
             }
-            ApplyTrackerEvent(ev);
         }
+        ApplyTrackerEvents(events);
+    }
+
+    // The events of one moment (a floor change is three) are one commit.
+    void ApplyTrackerEvents(const std::vector<TrackerEvent>& events) {
+        if (events.empty()) return;
+        RunDatabase::Batch batch(m_db);
+        // The History tab shows an expanded run as it goes; the list only starts and ends.
+        if (m_runId >= 0 && m_hist.expandedRun == m_runId) m_hist.dirty = true;
+        for (const auto& ev : events) ApplyTrackerEvent(ev);
+    }
+
+    // The plugin is being turned off: the open run ends as leaving the trial ends it, and
+    // nothing of this session is left for the next one (the plugin object lives on).
+    void EndRecording() {
+        std::vector<TrackerEvent> events;
+        m_tracker.Finish(m_clock.Now(), events);
+        ApplyTrackerEvents(events);
+        m_tracker = RunTracker{};
+        m_runId = m_floorId = m_roomId = -1;
+        m_view = TickSnapshot{};
+        m_lastConsumedSeq = m_snap.seq;
+        m_floor = SekhemaFloor{};
+        m_res = SekhemaResources{};
+        m_ents = TrialEntities{};
+        m_route = CrystalRoute{};
+        m_panel = 0;
+        m_wasInTrial = false;
     }
 
     void ApplyTrackerEvent(const TrackerEvent& ev) {
@@ -612,7 +714,7 @@ private:
             m_roomId = m_db.BeginRoom(m_floorId, ev.layer, ev.roomIdx, ev.info, ev.atMs, ev.isBoss);
             break;
         case T::RoomRelabeled:
-            m_db.RelabelRoom(m_roomId, ev.roomIdx, ev.info);
+            m_db.RelabelRoom(m_roomId, ev.layer, ev.roomIdx, ev.info);
             break;
         case T::RoomStartAdjusted:
             m_db.UpdateRoomStart(m_roomId, ev.atMs);
@@ -635,27 +737,28 @@ private:
         }
     }
 
-    // ── trial-panel discovery (worker thread only) ───────────────────────────
-
-    // Walk up from a node to the top heap UI root via each element's parent. The
-    // SDK-exposed roots are the HUD (get_game_ui_root) and the inventory panel
-    // (get_ui_root); the trial panel lives under the top root above both.
+    // The top UI element above `node`: the trial panel lies under it, not under the roots the
+    // SDK names (the HUD, the inventory panel). 0 when there is none or the game's memory cannot
+    // be read now.
     uintptr_t WalkUpToRoot(uintptr_t node) {
-        for (int i = 0; i < 24 && LooksHeap(node); ++i) {
-            uintptr_t p = ctx()->Ui.Read(node).ParentAddress;
+        for (int i = 0; i < 24; ++i) {
+            if (!LooksHeap(node)) return 0;
+            const PluginSDK::UiElement element = ctx()->Ui.Read(node);
+            if (!element.Valid) return 0;
+            const uintptr_t p = element.ParentAddress;
             if (!LooksHeap(p) || p == node) break;
             node = p;
         }
         return node;
     }
 
-    // BFS from `root` for the first node that resolves a *classified* trial floor
-    // (ctx->Sekhema.ProbeFloor — a cheap host-side "does this node resolve a
-    // FloorData with a [1,64] layer vector?" pre-filter, no parent fallback —
-    // then a full SekhemaReader::Read to reject coincidental matches). Returns
-    // the panel address + its index path.
-    uintptr_t BfsFindPanel(uintptr_t root, std::vector<int>& outPath, SekhemaFloor& outFloor) {
-        if (!LooksHeap(root)) return 0;
+    // Breadth-first search below `root` for the first element that resolves a floor with known
+    // rooms: the cheap ProbeFloor first, then a full read, which rejects coincidental matches.
+    // With `acceptStructure` the first element that resolves only a layer graph is the answer
+    // when no floor has known rooms. Returns the element and its index path, 0 for none.
+    uintptr_t BfsFindPanel(uintptr_t root, bool acceptStructure, std::vector<int>& outPath,
+                           SekhemaFloor& outFloor) {
+        uintptr_t structural = 0;
         struct N { uintptr_t a; std::vector<int> p; int d; };
         std::queue<N> q;
         q.push({root, {}, 0});
@@ -666,8 +769,11 @@ private:
             if (ctx()->Sekhema.ProbeFloor(n.a) > 0) {
                 SekhemaFloor f = SekhemaReader::Read(n.a, ctx());
                 if (f.valid) { outPath = n.p; outFloor = std::move(f); return n.a; }
+                if (acceptStructure && !structural && f.structurePresent) {
+                    structural = n.a; outPath = n.p; outFloor = std::move(f);
+                }
             }
-            if (n.d >= 6) continue;   // panel sits at depth ~2; cap deep walks in non-trial maps
+            if (n.d >= 6) continue;   // the panel sits at depth ~2
             int cc = ctx()->Ui.Read(n.a).ChildCount;
             if (cc < 0) cc = 0;
             if (cc > 512) cc = 512;
@@ -679,13 +785,11 @@ private:
                 }
             }
         }
-        return 0;
+        return structural;
     }
 
     void LogDetect(const DetectDiag& d, const TickSnapshot& snap) {
-        // Count classification by KIND: with a rooms-hidden trial the tell is
-        // whether room TYPES (SanctumRooms -> floorTileset -> floorNum, which the
-        // run tracker needs) ever appear, or only afflictions/rewards.
+        // Counted by kind: only room types carry the tileset, the floor number's fallback.
         int types = 0, affl = 0, rew = 0;
         for (const auto& L : snap.floor.layers)
             for (const auto& r : L) {
@@ -705,16 +809,16 @@ private:
         fold(static_cast<uint64_t>(snap.floorNumArea));
         fold(d.accepted ? 1u : 0u); fold(d.viaCached ? 1u : 0u);
         fold(m_noTrialThisArea ? 1u : 0u); fold(snap.areaChangeCounter);
-        // Change-only, PLUS a ~3s heartbeat so an unchanged state (e.g. classified
-        // stuck at 0 while the player fights through the first room) still proves
-        // itself over time instead of looking like the log simply stopped.
+        // On a change, and every 3 s without one: an unchanged state (classified stuck at 0
+        // through the whole first room) must not look like a log that stopped.
         const bool changed   = (sig != m_lastDetectSig);
-        const bool heartbeat = (snap.nowMs - m_lastDetectLogMs) >= 3000;
+        const uint64_t nowMs = GetTickCount64();
+        const bool heartbeat = (nowMs - m_lastDetectLogMs) >= 3000;
         if (!changed && !heartbeat) return;
         m_lastDetectSig = sig;
-        m_lastDetectLogMs = snap.nowMs;
+        m_lastDetectLogMs = nowMs;
 
-        // per-layer room-count shape (a real floor looks like 1/3/4/4/5/6/6/1)
+        // Rooms per layer; a real floor looks like 1/3/4/4/5/6/6/1.
         char shape[128]; int off = 0; shape[0] = 0;
         const char* sep = "";
         for (size_t i = 0; i < snap.floor.layers.size() &&
@@ -739,29 +843,19 @@ private:
         ctx()->Log.Info(buf);
     }
 
-    // Resolve the trial panel: cached path -> the host's own panel (the memory
-    // profile's trial panel path, which Main publishes per game build; the
-    // plugin keeps no child index of its own: PoE2 1.0 added GameUI children
-    // and moved the fixed {1,84} this used to try) -> throttled BFS discovery.
-    // A fast path is accepted as soon as the graph resolves STRUCTURALLY
-    // (>=2 layers) — NOT requiring any classified room — so a rooms-hidden trial
-    // ("The Burden of Leadership": "Rooms are unknown on the Trial Map") is
-    // detected on FIRST entry instead of standing the plugin down for the whole
-    // floor; but only inside a Sanctum zone (the zone id): anywhere else an
-    // element must resolve a CLASSIFIED floor, so a stale path that lands on
-    // another element with a coincidental floor-pointer match draws nothing.
-    // The BFS fallback always requires a CLASSIFIED floor: its wide walk needs
-    // the stronger gate.
+    // Resolve the trial panel: the host's own panel (told by what it is; 0 under a controller or
+    // while no floor is loaded), then the path an earlier search found, then a search of the
+    // whole UI tree. Inside a Sanctum zone a graph that resolves STRUCTURALLY (>=2 layers) is
+    // enough, so a rooms-hidden trial ("The Burden of Leadership": "Rooms are unknown on the
+    // Trial Map") is detected on first entry; anywhere else an element must resolve a CLASSIFIED
+    // floor, so a coincidental floor-pointer match draws nothing.
     uintptr_t FindTrialPanel(SekhemaFloor& outFloor, DetectDiag* diag = nullptr) {
-        // Stood down for this area: the one-shot BFS failed AND no structural panel
-        // was found, so there is no trial here. Skip until the next area change.
         if (m_noTrialThisArea) return 0;
 
-        uintptr_t root = WalkUpToRoot(ctx()->Ui.GetUiRoot());
-        if (!LooksHeap(root)) return 0;
+        // Refused memory reads say nothing about the panel: the tick is no attempt.
+        const uintptr_t root = WalkUpToRoot(ctx()->Ui.GetUiRoot());
+        if (!root) return 0;
 
-        // Accept a fast path on structural presence alone (>=2 layers) in a
-        // Sanctum zone, on a classified floor anywhere else.
         const bool sanctumZone = m_areaFloorCache > 0;
         auto tryPanel = [&](uintptr_t panel, bool cached) -> uintptr_t {
             if (!LooksHeap(panel)) return 0;
@@ -772,7 +866,7 @@ private:
                 diag->classified = f.classifiedRooms; diag->viaCached = cached;
             }
             if (f.structurePresent && (sanctumZone || f.valid)) {
-                m_discoverAttempts = 0;
+                ResetDiscovery();
                 outFloor = std::move(f);
                 if (diag) diag->accepted = true;
                 return panel;
@@ -780,35 +874,42 @@ private:
             return 0;
         };
 
+        if (uintptr_t p = tryPanel(ctx()->Sekhema.GetPanel(), false)) return p;
         if (!m_cachedPath.empty())
             if (uintptr_t p = tryPanel(ctx()->Ui.FollowPath(root, m_cachedPath.data(),
                                                             static_cast<int>(m_cachedPath.size())), true))
                 return p;
 
-        // The host's panel (0 on a host without it, under a controller, or when
-        // the profile's path does not reach an element with a floor pointer).
-        if (uintptr_t p = tryPanel(ctx()->Sekhema.GetPanel(), false))
-            return p;
+        // In a zone that is no trial zone one look is enough.
+        if (InOtherZone()) { m_noTrialThisArea = true; return 0; }
 
-        // Fast paths did not resolve a structural graph. The fallback BFS walks
-        // the whole game UI tree — run it at most ONCE per area, after a short
-        // settle, then stand down.
-        if (++m_discoverAttempts == kBfsAttemptAt) {
-            std::vector<int> found;
-            SekhemaFloor bf;
-            uintptr_t bpanel = BfsFindPanel(root, found, bf);
-            if (bpanel) {
-                m_cachedPath = std::move(found);
-                if (diag) {
-                    diag->accepted = true; diag->node = bpanel;
-                    diag->layers = static_cast<int>(bf.layers.size());
-                    diag->structPresent = bf.structurePresent; diag->valid = bf.valid;
-                    diag->classified = bf.classifiedRooms;
-                }
-                outFloor = std::move(bf);
-                return bpanel;
+        // The search walks up to 60000 elements (about 0.3 s on this thread): once after a short
+        // settle, and in a Sanctum zone, where the panel must be, again at growing intervals.
+        if (++m_discoverAttempts < kSearchAfterAttempts) return 0;
+        const uint64_t nowMs = GetTickCount64();
+        if (nowMs < m_nextSearchMs) return 0;
+        std::vector<int> found;
+        SekhemaFloor floor;
+        const uintptr_t panel = BfsFindPanel(root, sanctumZone, found, floor);
+        if (!m_running.load(std::memory_order_acquire)) return 0;   // cut by the shutdown: no answer
+        if (panel) {
+            m_cachedPath = std::move(found);
+            ResetDiscovery();
+            if (diag) {
+                diag->accepted = true; diag->node = panel;
+                diag->layers = static_cast<int>(floor.layers.size());
+                diag->structPresent = floor.structurePresent; diag->valid = floor.valid;
+                diag->classified = floor.classifiedRooms;
             }
-            m_noTrialThisArea = true;   // one BFS, nothing structural — stop until area change
+            outFloor = std::move(floor);
+            return panel;
+        }
+        if (sanctumZone) {
+            static constexpr uint64_t kSearchAgainMs[] = { 5000, 15000, 60000 };
+            m_nextSearchMs = nowMs + kSearchAgainMs[(std::min)(m_searches, 2)];
+            ++m_searches;
+        } else {
+            m_noTrialThisArea = true;
         }
         return 0;
     }
@@ -823,6 +924,6 @@ extern "C" PLUGIN_API void               DestroyPlugin(PluginSDK::Plugin* p) { d
 POEFIXER_PLUGIN_INFO(
     "SekhemaHelper",
     "Sekhema Helper",
-    "1.0.7",
+    "1.0.8",
     "POEFixer",
     "Trial of the Sekhemas helper: scores every room, recommends the best route to the boss and marks it on the in-game map.")

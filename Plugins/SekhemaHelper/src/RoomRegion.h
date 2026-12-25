@@ -1,16 +1,11 @@
 #pragma once
-// RoomRegion.h — automatic current-room detection over the walkable grid.
+// RoomRegion.h — the room the player is in, from the walkable grid.
 //
-// A Sekhema floor is one huge map whose rooms are closed pockets separated by
-// walls and (Triggerable-blockage) doors. The player's room is therefore the
-// connected component of walkable cells around the player once every CLOSED
-// door's gap is sealed. No manual radius needed: walls and door state bound
-// the flood themselves; when a door opens the region naturally grows through
-// it.
+// A Sekhema floor is one huge map whose rooms are pockets closed by walls and (Triggerable-
+// blockage) doors. The room is the connected component of walkable cells around the player once
+// every CLOSED door's gap is sealed; through an open door it grows into the next one.
 //
-// Pure (raw 4-bit grid in, POD out) so it is standalone-testable. Nibble
-// packing follows the game truth used by the host radar RENDERER and
-// GameClient_Map: even column = LOW nibble, odd column = HIGH nibble.
+// SDK-free. The raw grid holds one cell per nibble: even column = LOW, odd column = HIGH.
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -24,8 +19,8 @@ struct DoorSeal {
     bool closed = false;  // only closed doors seal
 };
 
-// Coarse (downsampled) view of the crop around the player + the player's
-// flood component. All public helpers take RAW grid coordinates.
+// The crop around the player in coarse cells, and the player's component in it. A GridPoint of
+// the Coarse* helpers and InBounds is a coarse cell of the crop, everything else is raw.
 class RoomRegion {
 public:
     bool valid = false;
@@ -34,6 +29,7 @@ public:
     int cw = 0, ch = 0;               // coarse dimensions
     std::vector<uint8_t> walk;        // coarse walkability AFTER door seals
     std::vector<uint8_t> inRoom;      // player's component (subset of walk)
+    bool cut = false;                 // the component runs on past the crop's edge
 
     GridPoint ToCoarse(float rawX, float rawY) const {
         return { (static_cast<int>(rawX) - cropX) / gridSize,
@@ -54,15 +50,18 @@ public:
         return InBounds(c) && inRoom[c.y * cw + c.x] != 0;
     }
 
-    // Is a raw-grid position part of the current room? `dilateCoarse` extends
-    // membership to cells NEAR the component so objects standing on unwalkable
-    // props (crystal pedestals, chest platforms) still count.
+    // Whether a place belongs to the room. Up to `dilateCoarse` cells beside the component count
+    // too: objects stand on unwalkable props (crystal pedestals, chest platforms).
     bool Contains(float rawX, float rawY, int dilateCoarse = 3) const;
+
+    // Would a new build from this player position give the same room (with unchanged door
+    // seals)? Not for a component the crop cut off, nor from a cell of another pocket.
+    bool Holds(float rawX, float rawY) const;
 };
 
-// Build the region: crop [player ± maxSpanRaw], majority-downsample, zero the
-// coarse cells within `sealRadiusRaw` of every CLOSED door, then flood-fill
-// (8-neighbour) from the player's cell (snapped to walkable within 5 cells).
+// The region in the crop [player ± maxSpanRaw]: coarse cells within `sealRadiusRaw` of a closed
+// door are sealed, then an 8-neighbour flood fill runs from the player's cell. Not valid when
+// no walkable cell lies within 5 coarse cells of the player.
 RoomRegion BuildRoomRegion(const uint8_t* grid, int w, int h, std::size_t sizeBytes,
                            float playerX, float playerY,
                            const std::vector<DoorSeal>& doors,

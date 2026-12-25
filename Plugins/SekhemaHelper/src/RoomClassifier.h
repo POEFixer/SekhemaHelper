@@ -1,7 +1,6 @@
 #pragma once
-// RoomClassifier.h — DAT FK -> room type / affliction / reward. Pure string
-// policy over the FK strings ctx->Sekhema.Content() resolves host-side
-// (table path / row id / row name); SDK-free and standalone-tested.
+// RoomClassifier.h — room type, affliction and reward from the DAT references of a floor's
+// contents (table path, row id, row name, as ctx->Sekhema.Content() gives them). SDK-free.
 #include "Model.h"
 #include <algorithm>
 #include <cctype>
@@ -29,7 +28,7 @@ inline std::vector<std::string> SplitOn(const std::string& s, char sep) {
     return out;
 }
 
-// "Caverns_Arena_03" -> parts[1]="Arena" -> "Hourglass"; unknown tokens identity.
+// "Caverns_Arena_03" -> "Arena" -> "Hourglass"; any other token is the type itself.
 inline std::string ExtractRoomType(const std::string& id) {
     auto parts = SplitOn(id, '_');
     if (parts.size() < 2) return "";
@@ -44,14 +43,15 @@ inline std::string ExtractRoomType(const std::string& id) {
 // names are identities (run history, floor labels); Text.h shows them as text.
 inline constexpr const char* kFloorTilesets[] = { "Caverns", "Ruins", "Depths", "Abyss" };
 
-// "Caverns"=1, "Ruins"=2, "Depths"=3, "Abyss"=4, else 0 (SanctumFloors.dat order).
+// 1..4, 0 for anything else.
 inline int FloorNumFromTileset(const std::string& t) {
     for (int i = 0; i < 4; ++i)
         if (t == kFloorTilesets[i]) return i + 1;
     return 0;
 }
 
-// lowercase, first-match-wins (order matters). "" if nothing matches (-> base weight).
+// The first match wins, so the order matters. "" when nothing matches (weight 0). Every name
+// returned here needs a row in MakeDefaultProfile's rewardWeights and a text (I18nKeys.h).
 inline std::string MapReward(const std::string& id) {
     std::string s = LowerCopy(id);
     if (HasSub(s, "key"))
@@ -65,17 +65,17 @@ inline std::string MapReward(const std::string& id) {
     if (HasSub(s, "honor") || HasSub(s, "honour")) return "Honour";
     if (HasSub(s, "boon"))     return "Boon";
     if (HasSub(s, "curse"))    return "Curse";
-    if (HasSub(s, "random"))   return "Random";
+    // TreasureLegendRandom is the shrine the game calls "Honour Galai": it restores Honour,
+    // gives a random Boon and cleanses a random Affliction.
+    if (HasSub(s, "random"))   return "Honour Galai";
     return "";
 }
 
-// Applies one resolved content FK pair to the room. Dispatch on the table
-// path: "SanctumPersistentEffects" -> affliction = rowName; "SanctumRooms" ->
-// rowId -> Treasure?MapReward:ExtractRoomType. The service resolves BOTH id
-// and name unconditionally — only the field meaningful for the table is read
-// here (the other may hold noise where the row layout differs).
-// outFloorTileset (optional): first SanctumRooms id prefix seen ("Depths_..." ->
-// "Depths") — identifies the floor (FloorNumFromTileset).
+// Applies one content reference to the room: SanctumPersistentEffects gives the affliction,
+// SanctumRooms the reward (a "Treasure" row) or the room type; other tables are ignored. The
+// host reads both id and name whatever the table, and rowName of a SanctumRooms row can be
+// noise. `outFloorTileset` (optional) takes the first SanctumRooms id prefix ("Depths_..." ->
+// "Depths").
 void ClassifyFk(SekhemaRoom& room, const std::string& tablePath,
                 const std::string& rowId, const std::string& rowName,
                 std::string* outFloorTileset = nullptr);

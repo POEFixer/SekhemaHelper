@@ -3,7 +3,6 @@
 #include <d3d11.h>
 #include <fstream>
 
-// stb_image implementation — define once in this TU
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
 #include "../../../POEFixer/imgui/stb_image.h"
@@ -22,8 +21,8 @@ ImTextureID AfflictionIcons::Get(const char* iconFile) {
     if (it != m_cache.end()) return it->second;
 
     ImTextureID tex{};
-    // fs::path overload keeps the read Unicode-safe (the plugin may live under a
-    // non-ASCII user directory); decode from memory so stbi never opens a file.
+    // Opened through fs::path and decoded from memory: stbi's own file open is ANSI, and the
+    // plugin may live under a non-ASCII user directory.
     std::ifstream f(m_dir / iconFile, std::ios::binary);
     if (f.is_open()) {
         std::vector<unsigned char> bytes((std::istreambuf_iterator<char>(f)),

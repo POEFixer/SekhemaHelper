@@ -1,10 +1,21 @@
 #include "RunTracker.h"
 
+#include <algorithm>
+
 namespace sekhema {
 
-// Absence window after which a tracked boss that vanished from the entity list
-// counts as dead (covers despawn-on-death; Zarokh phase blinks are shorter).
+// A tracked boss that is out of the entity list for this long counts as dead (covers
+// despawn-on-death; Zarokh phase blinks are shorter) ...
 static constexpr uint64_t kBossAbsenceMs = 5000;
+// ... counting only the time the player is this near (grid cells) to its last place: an
+// entity also leaves the list about 100 cells away from the player.
+static constexpr float kBossAbsenceRange = 80.0f;
+// The most one tick adds to that time (a tick is 150 ms; between two ticks with an unread
+// floor nobody looked).
+static constexpr uint64_t kMaxTickMs = 1000;
+// A graph that disagrees with the floor's is a bad read until it has read the same
+// for this long; then it is the truth.
+static constexpr uint64_t kGraphDriftMs = 2000;
 
 TrackerEvent RunTracker::Ev(TrackerEvent::Type t, uint64_t atMs) const {
     TrackerEvent e;
@@ -13,38 +24,57 @@ TrackerEvent RunTracker::Ev(TrackerEvent::Type t, uint64_t atMs) const {
     return e;
 }
 
-void RunTracker::OpenRoom(std::vector<TrackerEvent>& out, const TrackerInput& in,
-                          int layer, int idx, const TrackerRoomInfo& info, bool isBoss,
-                          bool atFloorStart, uint64_t atMs) {
+void RunTracker::OpenRoom(std::vector<TrackerEvent>& out, int layer, int idx,
+                          const TrackerRoomInfo& info, bool isBoss, bool atFloorStart,
+                          uint64_t atMs) {
     m_roomOpen = true; m_roomCleared = false; m_roomIsBoss = isBoss;
     m_roomAtFloorStart = atFloorStart; m_roomStartAdjusted = false;
     m_roomLayer = layer; m_roomIdx = idx; m_roomStartMs = atMs; m_roomClearedMs = 0;
     m_roomInfo = info;
-    (void)in;
     TrackerEvent e = Ev(TrackerEvent::Type::RoomEntered, atMs);
     e.layer = layer; e.roomIdx = idx; e.info = info; e.isBoss = isBoss;
     out.push_back(e);
 }
 
-// The device-at-the-room's-end moment: the room is done — emit RoomCleared and
-// keep it as the frozen ✓ display until the next room starts.
-void RunTracker::FreezeRoom(std::vector<TrackerEvent>& out, uint64_t atMs) {
-    if (!m_roomOpen || m_roomCleared) return;
+// The boss room starts. Only bosses seen from now on count for the kill: one seen
+// earlier (through the wall) may be out of the list again.
+void RunTracker::OpenBossRoom(std::vector<TrackerEvent>& out, const TrackerInput& in) {
+    CloseRoomIfOpen();
+    const int layer = std::clamp(m_layerCount - 1, 0, 7);
+    OpenRoom(out, layer, 0, in.rooms[layer], /*isBoss*/true, false, in.nowMs);
+    m_bossRoomOpened = true;
+    m_pending = Pending{};
+    m_bosses.clear();
+    m_bossLastMs = 0;
+}
+
+// The open room is done: emits RoomCleared and keeps the room as the frozen ✓ display until the
+// next one starts. False when no room is open or it was cleared before.
+bool RunTracker::FreezeRoom(std::vector<TrackerEvent>& out, uint64_t atMs) {
+    if (!m_roomOpen || m_roomCleared) return false;
     TrackerEvent e = Ev(TrackerEvent::Type::RoomCleared, atMs);
     e.layer = m_roomLayer; e.roomIdx = m_roomIdx; e.info = m_roomInfo; e.isBoss = m_roomIsBoss;
     out.push_back(e);
     m_roomCleared = true;
     m_roomClearedMs = atMs;
     ++m_roomsCleared;
+    return true;
 }
 
-void RunTracker::CloseRoomIfOpen(std::vector<TrackerEvent>& out, uint64_t atMs, bool emitCleared) {
+// Ends the display of the open room; one that was not cleared stays un-cleared.
+void RunTracker::CloseRoomIfOpen() {
     if (!m_roomOpen) return;
-    if (!m_roomCleared && emitCleared)
-        FreezeRoom(out, atMs);
     m_roomOpen = false; m_roomCleared = false; m_roomIsBoss = false;
     m_roomAtFloorStart = false; m_roomStartAdjusted = false;
     m_roomClearedMs = 0;
+}
+
+void RunTracker::RelabelRoom(std::vector<TrackerEvent>& out, int layer, int idx,
+                             const TrackerRoomInfo& info, uint64_t atMs) {
+    m_roomLayer = layer; m_roomIdx = idx; m_roomInfo = info;
+    TrackerEvent e = Ev(TrackerEvent::Type::RoomRelabeled, atMs);
+    e.layer = layer; e.roomIdx = idx; e.info = info;
+    out.push_back(e);
 }
 
 void RunTracker::EnterFloor(std::vector<TrackerEvent>& out, const TrackerInput& in) {
@@ -52,23 +82,25 @@ void RunTracker::EnterFloor(std::vector<TrackerEvent>& out, const TrackerInput& 
     m_floorStartMs = in.nowMs; m_layerCount = in.layerCount;
     m_roomsCleared = 0; m_bossKilledThisFloor = false; m_bossRoomOpened = false;
     m_prevChoicesMade = in.choicesMade;
+    m_driftMs = 0;
+    m_honourEmptyMs = 0; m_hpEmptyMs = 0;   // a new floor: the run went on
     m_floorOpen = true;
     m_pending = Pending{};
     m_bosses.clear();
+    m_bossLastMs = 0;
     out.push_back(Ev(TrackerEvent::Type::FloorEntered, in.nowMs));
 
-    // The floor's current room opens at zone arrival (fresh floor: layer 0 with
-    // unknown identity — its commit is late; floors 2-4 include the rest area
-    // until the entrance flip re-anchors the start).
+    // The floor's current room opens at zone arrival: on a fresh floor layer 0, its identity
+    // unknown until its late commit, its start moved later by the entrance door's flip.
     int layer = (in.choicesMade > 0) ? in.choicesMade - 1 : 0;
     if (layer > 7) layer = 7;
     int idx = (in.choicesMade > 0) ? in.choices[layer] : -1;
-    OpenRoom(out, in, layer, idx, in.rooms[layer], false, /*atFloorStart*/true, in.nowMs);
+    OpenRoom(out, layer, idx, in.rooms[layer], false, /*atFloorStart*/true, in.nowMs);
 }
 
 void RunTracker::ExitFloor(std::vector<TrackerEvent>& out, uint64_t atMs) {
     if (!m_floorOpen) return;
-    CloseRoomIfOpen(out, atMs, /*emitCleared*/false);   // unfinished rooms stay un-cleared
+    CloseRoomIfOpen();
     m_pending = Pending{};
     TrackerEvent e = Ev(TrackerEvent::Type::FloorExited, atMs);
     e.roomsCleared = m_roomsCleared;
@@ -76,15 +108,60 @@ void RunTracker::ExitFloor(std::vector<TrackerEvent>& out, uint64_t atMs) {
     m_floorOpen = false;
 }
 
-void RunTracker::EndRun(std::vector<TrackerEvent>& out, const TrackerInput& in,
-                        const char* status, uint64_t atMs) {
-    TrackerEvent e = Ev(TrackerEvent::Type::RunEnded, atMs);
+// The floor is done: `killMs` is the moment of the kill, `nowMs` the one it is known.
+void RunTracker::FloorBossDied(std::vector<TrackerEvent>& out, uint64_t killMs, uint64_t nowMs) {
+    if (m_roomIsBoss) FreezeRoom(out, killMs);                // boss room cleared at the kill
+    m_bossKilledThisFloor = true;
+    ++m_floorsDone;
+    m_lastBossKillMs = killMs;
+    out.push_back(Ev(TrackerEvent::Type::FloorBossKilled, killMs));
+    m_ov.lockedFloorNum = m_floorNum;
+    m_ov.lockedFloorDurationMs = killMs - m_floorStartMs;
+    m_ov.floorLockedMs = nowMs;
+}
+
+// `endMs` is the run's end; `nowMs` the moment it was closed.
+void RunTracker::EndRun(std::vector<TrackerEvent>& out, const char* status, uint64_t endMs,
+                        uint64_t nowMs) {
+    TrackerEvent e = Ev(TrackerEvent::Type::RunEnded, endMs);
     e.runStatus = status;
     e.floorsDone = m_floorsDone; e.lastFloor = m_floorNum;
-    e.honourEnd = in.honour;
+    e.honourEnd = m_prevHonour;
     out.push_back(e);
     m_runEnded = true;
-    if (e.runStatus == "completed") { m_ov.runComplete = true; m_ov.runEndMs = atMs; }
+    if (e.runStatus == "completed") {
+        m_ov.runComplete = true; m_ov.runEndMs = endMs; m_ov.runClosedMs = nowMs;
+    }
+}
+
+// When Honour or life ran out for good (the first of the two), 0 when neither did.
+uint64_t RunTracker::FailedAtMs() const {
+    if (m_honourEmptyMs != 0 && m_hpEmptyMs != 0) return (std::min)(m_honourEmptyMs, m_hpEmptyMs);
+    return m_honourEmptyMs != 0 ? m_honourEmptyMs : m_hpEmptyMs;
+}
+
+// The player is out of the trial: completed if the (last) floor's boss died, failed if
+// Honour or life had run out, else abandoned.
+void RunTracker::LeaveTrial(std::vector<TrackerEvent>& out, uint64_t nowMs) {
+    if (m_runEnded) {
+        ExitFloor(out, nowMs);
+    } else if (m_bossKilledThisFloor) {
+        ExitFloor(out, nowMs);
+        EndRun(out, "completed", m_lastBossKillMs, nowMs);
+    } else if (const uint64_t failedMs = FailedAtMs()) {
+        ExitFloor(out, failedMs);
+        EndRun(out, "failed", failedMs, nowMs);
+    } else {
+        ExitFloor(out, nowMs);
+        EndRun(out, "abandoned", nowMs, nowMs);
+    }
+    ResetToIdle();
+}
+
+void RunTracker::Finish(uint64_t nowMs, std::vector<TrackerEvent>& out) {
+    if (!m_inTrial) return;
+    LeaveTrial(out, nowMs);
+    UpdateOverlay();
 }
 
 void RunTracker::ResetToIdle() {
@@ -93,13 +170,14 @@ void RunTracker::ResetToIdle() {
     m_roomAtFloorStart = false; m_roomStartAdjusted = false;
     m_roomLayer = -1; m_roomIdx = -1; m_roomClearedMs = 0;
     m_pending = Pending{};
+    m_driftMs = 0;
     m_doorOpen.clear(); m_bosses.clear();
     m_prevHonour = -1; m_prevHp = -1;
-    m_ov.inTrial = false; m_ov.roomOpen = false;   // runComplete/runEndMs kept for overlay linger
+    m_honourEmptyMs = 0; m_hpEmptyMs = 0;
+    m_ov.inTrial = false; m_ov.roomOpen = false;   // the run-complete fields stay for the overlay's linger
 }
 
-void RunTracker::UpdateOverlay(const TrackerInput& in) {
-    (void)in;
+void RunTracker::UpdateOverlay() {
     m_ov.inTrial = m_inTrial;
     m_ov.runStartMs = m_runStartMs;
     m_ov.floorStartMs = m_floorStartMs;
@@ -115,10 +193,60 @@ void RunTracker::UpdateOverlay(const TrackerInput& in) {
                                                : (m_roomOpen ? std::string("?") : std::string()));
 }
 
-void RunTracker::Tick(const TrackerInput& in, std::vector<TrackerEvent>& out) {
-    if (!in.inGame) return;   // frozen (menus/loading app states)
+// Takes the graph as it reads now for this floor's. The open room moves to the layer it
+// names, unless a door click opened it ahead of its commit.
+void RunTracker::AdoptGraph(std::vector<TrackerEvent>& out, const TrackerInput& in) {
+    const bool counterWasHigh = in.choicesMade < m_prevChoicesMade;
+    m_layerCount = in.layerCount;
+    m_prevChoicesMade = in.choicesMade;
+    m_pending = Pending{};                                    // committed by the graph that was wrong
+    if (!m_roomOpen || m_roomIsBoss) return;
 
-    // Area change: entity ids are per-instance — reset the door/boss sensors.
+    const int committed = (in.choicesMade > 0) ? (std::min)(in.choicesMade - 1, 7) : 0;
+    const bool aheadOfCommit = m_roomIdx < 0 && m_roomLayer == in.choicesMade;
+    if (!aheadOfCommit) {
+        const int idx = (in.choicesMade > 0) ? in.choices[committed] : -1;
+        if (m_roomLayer != committed || m_roomIdx != idx)
+            RelabelRoom(out, committed, idx, in.rooms[committed], in.nowMs);
+    }
+    // A counter that read too high also "cleared" the room the player is still in.
+    if (counterWasHigh && m_roomCleared && m_roomClearedMs == m_commitFreezeMs) {
+        m_roomCleared = false; m_roomClearedMs = 0;
+        --m_roomsCleared;
+    }
+}
+
+// True while the graph read of this tick is not to be used: it has another layer count
+// than the floor's, or fewer choices than were made. The same reading held for
+// kGraphDriftMs is adopted, so one bad read cannot silence the rest of the floor.
+bool RunTracker::GraphDrifted(std::vector<TrackerEvent>& out, const TrackerInput& in) {
+    if (in.layerCount == m_layerCount && in.choicesMade >= m_prevChoicesMade) {
+        m_driftMs = 0;
+        return false;
+    }
+    if (m_driftMs == 0 || in.layerCount != m_driftLayers || in.choicesMade != m_driftChoices) {
+        m_driftMs = in.nowMs; m_driftLayers = in.layerCount; m_driftChoices = in.choicesMade;
+        return true;
+    }
+    if (in.nowMs - m_driftMs < kGraphDriftMs) return true;
+    m_driftMs = 0;
+    AdoptGraph(out, in);
+    return false;
+}
+
+// Remembers since when a vital that was above 0 reads 0; above 0 again it is no longer
+// empty (a boon can defy death). -1 (unknown) changes nothing.
+static void NoteVital(int value, uint64_t nowMs, int& prev, uint64_t& emptyMs) {
+    if (value < 0) return;
+    if (value > 0) emptyMs = 0;
+    else if (prev > 0) emptyMs = nowMs;
+    prev = value;
+}
+
+void RunTracker::Tick(const TrackerInput& in, std::vector<TrackerEvent>& out) {
+    if (!in.inGame) return;
+
+    // Entity ids are per area instance: the door and boss sensors start anew.
     if (!m_areaCounterInit) {
         m_areaCounterInit = true;
         m_lastAreaCounter = in.areaChangeCounter;
@@ -128,9 +256,8 @@ void RunTracker::Tick(const TrackerInput& in, std::vector<TrackerEvent>& out) {
         m_bosses.clear();
     }
 
-    // Selector-door closed->open flip detection (first sighting is never a
-    // flip). Completion/transition doors are tracked for debugging only — the
-    // device commit is the room-cleared signal in this model.
+    // A selector door going from closed to open; a first sighting is never a flip. The other door
+    // kinds say nothing here: the device's commit is the room-cleared signal.
     bool selectorFlipped = false;
     for (const auto& d : in.doors) {
         auto it = m_doorOpen.find(d.id);
@@ -141,111 +268,82 @@ void RunTracker::Tick(const TrackerInput& in, std::vector<TrackerEvent>& out) {
     }
     if (selectorFlipped) m_lastSelectorFlipMs = in.nowMs;
 
-    // Trial-Map panel opening edge (the device only exists at a room's end
-    // junction / the floor foyer, so an opening while a room is engaged is the
-    // player standing at ITS end = the user-facing "room done" moment).
+    // The map device stands only at a room's end and in the floor's foyer, so the panel opening
+    // while a room is engaged means the player is at that room's end.
     const bool panelOpened = in.panelVisible && !m_prevPanelVisible;
     m_prevPanelVisible = in.panelVisible;
 
-    // Fail-edge sensors (recorded across all in-trial paths).
-    const bool honourFail = m_inTrial && !m_runEnded && (in.honour == 0 && m_prevHonour > 0);
-    const bool hpFail     = m_inTrial && !m_runEnded && (in.playerHp == 0 && m_prevHp > 0);
-    if (in.honour   >= 0) m_prevHonour = in.honour;
-    if (in.playerHp >= 0) m_prevHp = in.playerHp;
+    NoteVital(in.honour, in.nowMs, m_prevHonour, m_honourEmptyMs);
+    NoteVital(in.playerHp, in.nowMs, m_prevHp, m_hpEmptyMs);
 
     if (!m_inTrial) {
         if (in.floorValid && in.floorNum > 0) {
             m_inTrial = true; m_runEnded = false;
             m_runStartMs = in.nowMs; m_floorsDone = 0; m_lastBossKillMs = 0;
-            m_ov = Overlay{};   // clears any previous run's lock-in / complete state
+            m_ov = Overlay{};
             m_floorNum = in.floorNum; m_floorName = in.floorName;   // for Ev() on RunStarted
             TrackerEvent e = Ev(TrackerEvent::Type::RunStarted, in.nowMs);
             e.charName = in.charName; e.areaLevel = in.areaLevel;
             out.push_back(e);
             EnterFloor(out, in);
         }
-        UpdateOverlay(in);
-        return;
-    }
-
-    if (m_runEnded) {
-        // Completed (floor 4) or failed: only waiting for the trial exit.
-        if (in.trialAbsent) {
-            ExitFloor(out, in.nowMs);
-            ResetToIdle();
-        }
-        UpdateOverlay(in);
-        return;
-    }
-
-    if (honourFail || hpFail) {
-        ExitFloor(out, in.nowMs);
-        EndRun(out, in, "failed", in.nowMs);
-        UpdateOverlay(in);
+        UpdateOverlay();
         return;
     }
 
     if (in.trialAbsent) {
-        // Left the trial: completed if the (last) floor's boss died, else abandoned.
-        const bool completed = m_bossKilledThisFloor;
-        const uint64_t endMs = completed ? m_lastBossKillMs : in.nowMs;
-        ExitFloor(out, in.nowMs);
-        EndRun(out, in, completed ? "completed" : "abandoned", endMs);
-        ResetToIdle();
-        UpdateOverlay(in);
+        LeaveTrial(out, in.nowMs);
+        UpdateOverlay();
         return;
     }
 
-    if (!in.floorValid) { UpdateOverlay(in); return; }   // loading between floors
+    if (m_runEnded) { UpdateOverlay(); return; }         // floor 4 done: only the exit is left
+    if (!in.floorValid) { UpdateOverlay(); return; }     // loading between floors
 
     if (in.floorNum > 0 && in.floorNum != m_floorNum) {
+        // The door to the next floor opens only after the boss died, seen or not.
+        if (in.floorNum > m_floorNum && !m_bossKilledThisFloor) {
+            FloorBossDied(out, m_bossLastMs != 0 ? m_bossLastMs : in.nowMs, in.nowMs);
+        }
         ExitFloor(out, in.nowMs);
         EnterFloor(out, in);
-        UpdateOverlay(in);
+        UpdateOverlay();
         return;
     }
 
-    // ── same floor, panel valid: room logic ──────────────────────────────────
-    if (in.layerCount != m_layerCount) { UpdateOverlay(in); return; }       // drifted read
-    if (in.choicesMade < m_prevChoicesMade) { UpdateOverlay(in); return; }  // drifted read
+    if (GraphDrifted(out, in)) { UpdateOverlay(); return; }
 
     bool flipConsumed = false;
 
-    // 0) Device-open freeze: the map panel opening while a room is engaged
-    //    marks it done (green ✓, timer stops). Layer 0 needs its own commit
-    //    first — that distinguishes the room-end device from the floor-start
-    //    foyer device (opening the foyer map must not freeze the first room).
+    // 0) The map panel opening while a room is engaged clears it. Layer 0 needs its own commit
+    //    first: opening the map in the foyer must not freeze the floor's first room.
     if (panelOpened && m_roomOpen && !m_roomCleared && !m_roomIsBoss &&
         (m_roomLayer > 0 || in.choicesMade >= 1)) {
         FreezeRoom(out, in.nowMs);
     }
 
     // 1) Choice commits.
-    //    - The open room's OWN layer committing = late identity fill (relabel).
-    //    - A HIGHER layer committing = the player is at the junction: the open
-    //      room is done (freeze ✓ at the device). With a selector flip in the
-    //      same tick it was a direct click — the new room starts immediately;
-    //      without one it goes PENDING until the click.
+    //    - The open room's OWN layer: its late identity (relabel).
+    //    - A HIGHER layer: the player is at the junction and the open room is done. With a
+    //      selector flip it was the door click and the new room starts at once; without one it
+    //      is PENDING until the click.
     if (in.choicesMade > m_prevChoicesMade) {
         for (int L = m_prevChoicesMade; L < in.choicesMade && L < 8; ++L) {
             int idx = in.choices[L];
             if (m_roomOpen && L == m_roomLayer) {
-                if (m_roomIdx < 0 && idx >= 0) {
-                    m_roomIdx = idx; m_roomInfo = in.rooms[L];
-                    TrackerEvent e = Ev(TrackerEvent::Type::RoomRelabeled, in.nowMs);
-                    e.layer = L; e.roomIdx = idx; e.info = m_roomInfo;
-                    out.push_back(e);
-                }
+                if (m_roomIdx < 0 && idx >= 0)
+                    RelabelRoom(out, L, idx, in.rooms[L], in.nowMs);
             } else if (L > m_roomLayer || !m_roomOpen) {
-                FreezeRoom(out, in.nowMs);                    // device / click junction moment
-                // A click's door flip and its graph commit can land one tick
-                // apart — a flip in the last second means this commit IS the click.
+                if (FreezeRoom(out, in.nowMs))                // device / click junction moment
+                    m_commitFreezeMs = in.nowMs;
+                // A click's door flip and its commit can land a tick apart: a flip in the last
+                // second means this commit is the click.
                 const bool clickCommit = selectorFlipped ||
                     (m_lastSelectorFlipMs > 0 && in.nowMs >= m_lastSelectorFlipMs &&
                      in.nowMs - m_lastSelectorFlipMs <= 1000);
                 if (clickCommit) {
-                    CloseRoomIfOpen(out, in.nowMs, false);
-                    OpenRoom(out, in, L, idx, in.rooms[L], false, false, in.nowMs);
+                    CloseRoomIfOpen();
+                    OpenRoom(out, L, idx, in.rooms[L], false, false, in.nowMs);
                     m_pending = Pending{};
                     flipConsumed = true;
                 } else {
@@ -256,52 +354,48 @@ void RunTracker::Tick(const TrackerInput& in, std::vector<TrackerEvent>& out) {
         }
         m_prevChoicesMade = in.choicesMade;
     } else if (m_roomOpen && !m_roomIsBoss && m_roomLayer >= 0 && m_roomLayer < in.choicesMade) {
-        // Defensive relabel: the committed value was rewritten without a count
-        // change (map pre-selection overwritten by the real click).
+        // The committed value was rewritten without a count change: the map's pre-selection,
+        // overwritten by the click on another door.
         int cur = in.choices[m_roomLayer];
-        if (cur >= 0 && cur != m_roomIdx) {
-            m_roomIdx = cur; m_roomInfo = in.rooms[m_roomLayer];
-            TrackerEvent e = Ev(TrackerEvent::Type::RoomRelabeled, in.nowMs);
-            e.layer = m_roomLayer; e.roomIdx = cur; e.info = m_roomInfo;
-            out.push_back(e);
-        }
+        if (cur >= 0 && cur != m_roomIdx)
+            RelabelRoom(out, m_roomLayer, cur, in.rooms[m_roomLayer], in.nowMs);
     }
     if (m_roomOpen && m_roomInfo.type.empty() && m_roomLayer >= 0 && m_roomLayer < 8 &&
         !in.rooms[m_roomLayer].type.empty()) {
-        // Provisional/late classification caught up — refresh the label silently.
+        // The contents were read late: the label is refreshed without an event.
         m_roomInfo = in.rooms[m_roomLayer];
     }
     if (m_pending.active && m_pending.layer < in.choicesMade) {
-        // Pending identity may be rewritten by the click on the other door.
+        // The same rewrite, before the pending room starts.
         int cur = in.choices[m_pending.layer];
         if (cur >= 0 && cur != m_pending.idx) {
             m_pending.idx = cur; m_pending.info = in.rooms[m_pending.layer];
         }
     }
 
-    // 2) Selector flip not consumed by a same-tick commit:
-    //    a. a pending room starts NOW (the click after the device pre-commit);
-    //    a2. no pending but the current room is frozen (✓ at the device): the
-    //        flip IS the choice — the next layer starts immediately with a
-    //        lazy identity (the game may commit Choices[L] much later,
-    //        especially at the first junction; the commit relabels the room);
-    //    b. a floor-start room re-anchors its start to the entrance click
-    //       (removes the foyer/rest-area dwell from the first room's time);
-    //    c. with every normal layer committed and no active room, the flip is
-    //       the boss door — the boss room starts.
+    // 2) A selector flip no commit of this tick consumed is, in this order:
+    //    a. the click on the pending room's door;
+    //    b. with the open room cleared, the choice itself: the next layer starts, its identity
+    //       possibly unknown until the commit, which can come much later (above all at the
+    //       first junction); after the last normal layer it is the boss door;
+    //    c. in the floor's first room the entrance click: the room's start moves there, so the
+    //       time in the foyer does not count for it;
+    //    d. with every normal layer committed, the boss door.
     if (selectorFlipped && !flipConsumed) {
         if (m_pending.active) {
-            CloseRoomIfOpen(out, in.nowMs, false);            // frozen ✓ room ends here
-            OpenRoom(out, in, m_pending.layer, m_pending.idx, m_pending.info, false, false, in.nowMs);
+            CloseRoomIfOpen();                             // frozen ✓ room ends here
+            OpenRoom(out, m_pending.layer, m_pending.idx, m_pending.info, false, false, in.nowMs);
             m_pending = Pending{};
         } else if (m_roomOpen && m_roomCleared && !m_roomIsBoss &&
                    m_roomLayer + 1 < in.layerCount) {
-            int L = m_roomLayer + 1; if (L > 7) L = 7;
-            const bool isBoss = (L == in.layerCount - 1);
-            int idx = (L < in.choicesMade) ? in.choices[L] : (isBoss ? 0 : -1);
-            CloseRoomIfOpen(out, in.nowMs, false);
-            OpenRoom(out, in, L, idx, in.rooms[L], isBoss, false, in.nowMs);
-            if (isBoss) m_bossRoomOpened = true;
+            const int L = (std::min)(m_roomLayer + 1, 7);
+            if (L == in.layerCount - 1) {
+                OpenBossRoom(out, in);
+            } else {
+                CloseRoomIfOpen();
+                OpenRoom(out, L, (L < in.choicesMade) ? in.choices[L] : -1, in.rooms[L],
+                         false, false, in.nowMs);
+            }
         } else if (m_roomOpen && !m_roomCleared && m_roomAtFloorStart && m_roomLayer == 0 &&
                    !m_roomStartAdjusted && in.nowMs > m_roomStartMs) {
             m_roomStartMs = in.nowMs;
@@ -311,66 +405,56 @@ void RunTracker::Tick(const TrackerInput& in, std::vector<TrackerEvent>& out) {
             out.push_back(e);
         } else if (!m_bossRoomOpened &&
                    m_layerCount > 1 && m_prevChoicesMade >= m_layerCount - 1) {
-            // Every normal layer is committed — this flip is the boss door.
-            // The last room has no device-commit to freeze it, so the flip is
-            // also its cleared moment.
+            // No commit of a higher layer ever clears the last normal room, so the flip does.
             FreezeRoom(out, in.nowMs);
-            CloseRoomIfOpen(out, in.nowMs, false);
-            int bl = m_layerCount - 1; if (bl > 7) bl = 7;
-            OpenRoom(out, in, bl, 0, in.rooms[bl], /*isBoss*/true, false, in.nowMs);
-            m_bossRoomOpened = true;
-            m_pending = Pending{};
+            OpenBossRoom(out, in);
         }
     }
 
-    // 3) Boss sighting fallback: enter the boss room only when no normal room
-    //    is still active (the boss is visible through the wall from the last
-    //    room — a premature switch would cut that room short). A boss already
-    //    seen dying/dead forces the switch so the death machinery can run even
-    //    if the boss-door flip was missed.
+    // 3) Boss sighting fallback: a boss is visible through the wall from the last
+    //    room, so a sighting opens the boss room only once that room (the last
+    //    normal layer) is frozen. A boss already dead forces the switch so the
+    //    death machinery can run even if the boss-door flip was missed.
     if (!m_bossRoomOpened && !in.bosses.empty()) {
-        bool anyBossDead = false;
-        for (const auto& b : in.bosses)
-            if (!b.alive) { anyBossDead = true; break; }
-        if (!m_roomOpen || m_roomCleared || anyBossDead) {
+        const bool anyBossDead = std::any_of(in.bosses.begin(), in.bosses.end(),
+                                             [](const BossState& b) { return !b.alive; });
+        const bool lastRoomDone = m_roomCleared && m_roomLayer >= (std::min)(m_layerCount, 8) - 2;
+        if (!m_roomOpen || lastRoomDone || anyBossDead) {
             FreezeRoom(out, in.nowMs);   // only reachable un-frozen in the forced case
-            CloseRoomIfOpen(out, in.nowMs, false);
-            int bl = (in.layerCount > 0) ? in.layerCount - 1 : 0; if (bl > 7) bl = 7;
-            OpenRoom(out, in, bl, 0, in.rooms[bl], /*isBoss*/true, false, in.nowMs);
-            m_bossRoomOpened = true;
-            m_pending = Pending{};
+            OpenBossRoom(out, in);
         }
     }
 
-    // 4) Boss tracking + death (all seen bosses dead or long-absent).
-    for (const auto& b : in.bosses) {
-        auto& t = m_bosses[b.id];
-        t.lastAlive = b.alive;
-        t.lastPresentMs = in.nowMs;
-    }
-    if (m_bossRoomOpened && !m_bossKilledThisFloor && !m_bosses.empty()) {
-        bool allDead = true;
-        for (const auto& [id, t] : m_bosses) {
-            const bool deadByHp = !t.lastAlive;
-            const bool deadByAbsence =
-                in.nowMs > t.lastPresentMs && (in.nowMs - t.lastPresentMs) > kBossAbsenceMs;
-            if (!deadByHp && !deadByAbsence) { allDead = false; break; }
+    // 4) Boss tracking + death: every boss seen in the boss room is dead by hp, or gone
+    //    for kBossAbsenceMs with the player near its last place. The kill is stamped
+    //    with the moment of the last death or sighting, not of this decision.
+    if (m_bossRoomOpened && !m_bossKilledThisFloor) {
+        for (const auto& b : in.bosses) {
+            BossTrack& t = m_bosses[b.id];
+            if (b.alive) t.deadMs = 0;
+            else if (t.deadMs == 0) t.deadMs = in.nowMs;
+            t.seenMs = in.nowMs; t.goneMs = 0;
+            t.x = b.gridX; t.y = b.gridY;
+        }
+        const uint64_t tickMs = (std::min)(in.nowMs - m_bossTickMs, kMaxTickMs);
+        m_bossTickMs = in.nowMs;
+        bool allDead = !m_bosses.empty();
+        for (auto& [id, t] : m_bosses) {
+            m_bossLastMs = (std::max)(m_bossLastMs, t.deadMs != 0 ? t.deadMs : t.seenMs);
+            if (t.deadMs != 0) continue;
+            const float dx = in.playerX - t.x, dy = in.playerY - t.y;
+            const bool inReach = dx * dx + dy * dy <= kBossAbsenceRange * kBossAbsenceRange;
+            if (inReach && t.seenMs != in.nowMs) t.goneMs += tickMs;
+            if (t.goneMs <= kBossAbsenceMs) allDead = false;
         }
         if (allDead) {
-            FreezeRoom(out, in.nowMs);                         // boss room cleared at the kill
-            m_bossKilledThisFloor = true;
-            ++m_floorsDone;
-            m_lastBossKillMs = in.nowMs;
-            out.push_back(Ev(TrackerEvent::Type::FloorBossKilled, in.nowMs));
-            m_ov.lockedFloorNum = m_floorNum;
-            m_ov.lockedFloorDurationMs = in.nowMs - m_floorStartMs;
-            m_ov.floorBossKillMs = in.nowMs;
+            FloorBossDied(out, m_bossLastMs, in.nowMs);
             if (m_floorNum == 4)
-                EndRun(out, in, "completed", in.nowMs);
+                EndRun(out, "completed", m_bossLastMs, in.nowMs);
         }
     }
 
-    UpdateOverlay(in);
+    UpdateOverlay();
 }
 
 } // namespace sekhema

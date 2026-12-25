@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.8
+
+- A floor ends at the boss kill, not when you walk away from the boss.
+- Honour, Sacred Water and keys stay readable for the whole session, and a run lost on Honour is stored as failed.
+- Run History: real dates, no time counted in the pause menu, and no run lost when the plugin or the program is closed during it.
+- A Trial floor is no longer given up after a short read failure.
+- The crystal route can no longer freeze the program and takes much less processor time.
+- Map marks no longer cover the POEFixer menu and the plugin's windows.
+- Route advice: "Honour Galai" is recognised (it was shown as "Random"), so the recommended routes can change.
+- Your weights survive a crash or a damaged settings file.
+- New installs use F7 to show or hide the dashboard, because Auto My Aim uses F6. If you use both plugins and kept F6, change one of them. The key can be cleared.
+
 ## 1.0.7
 
 - Path of Exile 2 patch 1.0.1: the Queen of the Forest body armour (movement speed from evasion) is recognised again, so the build-aware room advice stays right for such a character.

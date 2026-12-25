@@ -9,10 +9,10 @@ void ComputeBestPath(SekhemaFloor& floor) {
 
     int L = (int)floor.layers.size();
     if (L == 0) return;
-    if (floor.playerLayer >= L) return;   // playerLayer < 0 = pre-first-choice (handled below)
+    if (floor.playerLayer >= L) return;
 
-    // dp[layer][room] = best cumulative score from this room to the deepest layer;
-    // nextChoice[layer][room] = the chosen child index in the next layer (-1 = none).
+    // dp: the best sum of weights from this room to the deepest layer; nextChoice: the room of
+    // the next layer on that way, -1 for none.
     std::vector<std::vector<double>> dp(L);
     std::vector<std::vector<int>>    nextChoice(L);
     for (int l = 0; l < L; ++l) {
@@ -34,18 +34,14 @@ void ComputeBestPath(SekhemaFloor& floor) {
                     }
                 }
             }
-            // Accumulate WEIGHTS along the path, not raw scores: strip the per-room
-            // base (kRoomScoreBase) or a branch that simply chains through one more
-            // room wins by ~1e6, drowning out the configured weights. (`best` is
-            // already a base-free child path-sum, so it is added as-is.)
             dp[l][r] = (room.score - kRoomScoreBase) + (bestIdx >= 0 ? best : 0.0);
-            floor.layers[l][r].pathScore = dp[l][r];   // for the dashboard's choice ranking
+            floor.layers[l][r].pathScore = dp[l][r];
             nextChoice[l][r] = bestIdx;
         }
     }
 
-    // Walk the chain from the current room — or, before the first choice
-    // (playerLayer < 0), from the best entrance (layer-0) room.
+    // From the current room; before the first choice (playerLayer < 0) from the best room of
+    // layer 0.
     int l = floor.playerLayer, r = floor.playerRoom;
     if (l < 0) {
         l = 0;

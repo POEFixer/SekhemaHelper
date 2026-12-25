@@ -1,31 +1,17 @@
 #include "ResourceReader.h"
 
 #include <algorithm>
-#include <initializer_list>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace sekhema {
 
-static uintptr_t Follow(const PluginSDK::Context* ctx, uintptr_t root,
-                        std::initializer_list<int> path) {
-    if (!ctx || !root) return 0;
-    std::vector<int> idx(path);
-    return ctx->Ui.FollowPath(root, idx.data(), static_cast<int>(idx.size()));
-}
-
-// Parse the integer shown by a leaf UI element. The displayed number is the
-// leaf's StringId StdWString, read host-side and delivered as UTF-8 by the
-// Sekhema service (Ui.GetStringId reads the same canonical field but narrows
-// non-ASCII to '?', which would mangle NBSP thousands separators). The string
-// may carry a delta suffix like "152(+0)" or an icon glyph, so parse the
-// LEADING digit run only (skipping thousands separators, incl. the UTF-8 NBSP
-// pair 0xC2 0xA0) and stop at the first terminator — NOT strip-all, which
-// would read "152(+0)" as 1520.
-// -1 when the element shows no number at all (an empty or a non-numeric text).
-static int ParseUiInt(const PluginSDK::Context* ctx, uintptr_t el) {
-    if (!ctx || !el) return -1;
-    std::string s = ctx->Sekhema.GetUiStringId(el);
+// The first number of a text the game shows, -1 when it has none. The text may carry a
+// delta suffix like "152(+0)" or an icon glyph, so only the LEADING digit run counts
+// (thousands separators skipped, incl. the UTF-8 NBSP pair 0xC2 0xA0): stripping every
+// other character would read "152(+0)" as 1520.
+static int LeadingInt(std::string_view s) {
     long long v = 0; bool started = false;
     for (size_t i = 0; i < s.size(); ++i) {
         unsigned char c = static_cast<unsigned char>(s[i]);
@@ -45,46 +31,84 @@ static int ParseUiInt(const PluginSDK::Context* ctx, uintptr_t el) {
     return started ? static_cast<int>(v) : -1;
 }
 
-SekhemaResources ReadResources(const PluginSDK::Context* ctx, uintptr_t /*trialPanel*/) {
+// The game writes this text from one format in every language: "<label> <white>{{0}/{1}}".
+bool ParseHonour(const std::string& text, int& current, int& maximum) {
+    const size_t open = text.rfind('{');
+    if (open == std::string::npos) return false;
+    const std::string_view inner = std::string_view(text).substr(open + 1);
+    const size_t slash = inner.find('/');
+    if (slash == std::string_view::npos) return false;
+    const int first = LeadingInt(inner.substr(0, slash));
+    const int second = LeadingInt(inner.substr(slash + 1));
+    if (first < 0 || second < 0) return false;
+    current = first;
+    maximum = second;
+    return true;
+}
+
+// The resource bar told by its content: six or more children; children 0..3 (Sacred Water,
+// bronze, silver, gold keys) show a number in their child 1; child 4 is the Honour text;
+// child 5 the Honour bar's frame. The numbers are the leaves' StringId strings, which the
+// Sekhema service delivers as UTF-8 (Ui.GetStringId narrows non-ASCII separators).
+// Fills `r` only when everything reads.
+static bool ReadBar(const PluginSDK::Context* ctx, uintptr_t bar, SekhemaResources& r) {
+    if (!bar || ctx->Ui.Read(bar).ChildCount < 6) return false;
+
+    int honour = 0, honourMax = 0;
+    const uintptr_t text = ctx->Ui.GetChildAt(bar, 4);
+    if (!text || !ParseHonour(ctx->Sekhema.GetUiStringId(text), honour, honourMax)) return false;
+    const uintptr_t frame = ctx->Ui.GetChildAt(bar, 5);
+    if (!frame || !(ctx->Ui.Read(frame).UnscaledWidth > 0.0f)) return false;
+
+    int numbers[4] = {};
+    for (int i = 0; i < 4; ++i) {
+        const int path[2] = { i, 1 };
+        const uintptr_t leaf = ctx->Ui.FollowPath(bar, path, 2);
+        numbers[i] = leaf ? LeadingInt(ctx->Sekhema.GetUiStringId(leaf)) : -1;
+        if (numbers[i] < 0) return false;
+    }
+
+    r.honourCurrent = honour;
+    r.honourMax     = honourMax;
+    r.honourPct     = honourMax > 0 ? (std::min)(100.0f * honour / honourMax, 100.0f) : 0.0f;
+    r.sacredWater   = numbers[0];
+    r.keysBronze    = numbers[1];
+    r.keysSilver    = numbers[2];
+    r.keysGold      = numbers[3];
+    r.valid         = true;
+    return true;
+}
+
+SekhemaResources ReadResources(const PluginSDK::Context* ctx, ResourceBarMemo& memo, uint64_t nowMs) {
     SekhemaResources r;
     if (!ctx) return r;
+    const uintptr_t inventory = ctx->Ui.GetUiRoot();
+    const uintptr_t parent = inventory ? ctx->Ui.Read(inventory).ParentAddress : 0;
+    if (!parent) return r;
 
-    // CE-verified on 0.5: the trial resource HUD lives under the "GameUi anchor" =
-    // the inventory root's parent. anchor.child[13] = { water@0, keys@1..3, honour@5 }.
-    // PoE2 1.0 creates more children of that anchor, so the index may now name
-    // another element: its SHAPE decides, all or nothing. Six or more children;
-    // children 0..3 show a number in their child 1; child 5 is the honour bar's
-    // frame (width > 0) whose child 1 is the fill, no wider than the frame. Any
-    // miss leaves every value at 0 and valid == false (nothing shown, no advice
-    // from resources), never a number read off another element.
-    constexpr int kHud = 13;
-    uintptr_t inv    = ctx->Ui.GetUiRoot();
-    uintptr_t anchor = inv ? ctx->Ui.Read(inv).ParentAddress : 0;
-    if (!anchor) return r;
-    const uintptr_t hud = Follow(ctx, anchor, {kHud});
-    if (!hud || ctx->Ui.Read(hud).ChildCount < 6) return r;
+    // The bar is a child of the inventory root's parent. The game moves children of that
+    // element while it runs (one of the first goes to the end, so every later child is one
+    // place earlier), so the last place is only the first guess.
+    for (int index = memo.index; index >= 0 && index >= memo.index - 1; --index) {
+        if (ReadBar(ctx, ctx->Ui.GetChildAt(parent, index), r)) {
+            memo.index = index;
+            return r;
+        }
+    }
 
-    const uintptr_t frame = Follow(ctx, anchor, {kHud, 5});
-    const uintptr_t fill  = Follow(ctx, anchor, {kHud, 5, 1});
-    if (!frame || !fill) return r;
-    const PluginSDK::UiElement fe = ctx->Ui.Read(fill);
-    const PluginSDK::UiElement fr = ctx->Ui.Read(frame);
-    if (fe.ParentAddress != frame || !(fr.UnscaledWidth > 0.0f) || !(fe.UnscaledWidth >= 0.0f) ||
-        fe.UnscaledWidth > fr.UnscaledWidth * 1.01f)
-        return r;
-
-    const int water  = ParseUiInt(ctx, Follow(ctx, anchor, {kHud, 0, 1}));
-    const int bronze = ParseUiInt(ctx, Follow(ctx, anchor, {kHud, 1, 1}));
-    const int silver = ParseUiInt(ctx, Follow(ctx, anchor, {kHud, 2, 1}));
-    const int gold   = ParseUiInt(ctx, Follow(ctx, anchor, {kHud, 3, 1}));
-    if (water < 0 || bronze < 0 || silver < 0 || gold < 0) return r;
-
-    r.honourPct   = std::clamp(100.0f * fe.UnscaledWidth / fr.UnscaledWidth, 0.0f, 100.0f);
-    r.sacredWater = water;
-    r.keysBronze  = bronze;
-    r.keysSilver  = silver;
-    r.keysGold    = gold;
-    r.valid       = true;
+    // One pass over all children, at most once a second. Two bars are none.
+    if (nowMs < memo.nextSearchMs) return r;
+    memo.nextSearchMs = nowMs + 1000;
+    const std::vector<uintptr_t> children = ctx->Ui.GetChildren(parent);
+    int found = -1;
+    for (size_t i = 0; i < children.size(); ++i) {
+        SekhemaResources candidate;
+        if (!ReadBar(ctx, children[i], candidate)) continue;
+        if (found >= 0) return SekhemaResources{};
+        found = static_cast<int>(i);
+        r = candidate;
+    }
+    if (found >= 0) memo.index = found;
     return r;
 }
 

@@ -1,14 +1,11 @@
 #pragma once
-// ChestTypes.h — registry of every Trial of the Sekhemas chest content type.
+// ChestTypes.h — every chest content type of the Trial of the Sekhemas, from Chests.dat
+// (Metadata/Chests/MarakethSanctum/*), the most valuable first: the Overlays table's default order.
 //
-// Source of truth: Chests.dat (Metadata/Chests/MarakethSanctum/*). The last
-// path segment encodes tier + content + quality, e.g. "GoldChestRadiusJewels1"
-// -> tier Gold, content "RadiusJewels", quality 1. Quality digit: 1 = base,
-// 2 = "Superior", 3 = "Prime" (a few one-offs like GoldChestGrandSpectrum have
-// no digit). "Burial" is the synthetic id for the untiered
-// SmallChests/BurialChamber{Pot,SmallChest,Urn}_NN breakables.
-//
-// Registry order = default highlight priority (top = most valuable).
+// The last path segment holds tier, content and quality: "GoldChestRadiusJewels1" is tier
+// Gold, content "RadiusJewels", quality 1 (1 = base, 2 = "Superior", 3 = "Prime"; a few, like
+// GoldChestGrandSpectrum, have no digit). "Burial" is our own id for the untiered breakables
+// SmallChests/BurialChamber{Pot,SmallChest,Urn}_NN.
 #include <imgui.h>
 #include <cstddef>
 #include <string>
@@ -17,7 +14,7 @@ namespace sekhema {
 
 struct ChestTypeInfo {
     const char* id;        // exact content token parsed from the metadata path
-    const char* uiName;    // Overlays-tab row name (in-game cache name)
+    const char* uiName;    // Overlays-tab row name in English (the game's cache name)
     const char* mapLabel;  // short label drawn on the map
     ImVec4      defaultColor;
     bool        defaultShow;

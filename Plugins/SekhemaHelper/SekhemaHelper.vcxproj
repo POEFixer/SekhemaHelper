@@ -83,8 +83,8 @@
   <ItemGroup>
     <ClCompile Include="src\SekhemaHelper.cpp" />
     <ClCompile Include="src\Settings.cpp" />
+    <ClCompile Include="src\SettingsFile.cpp" />
     <ClCompile Include="src\AfflictionIcons.cpp" />
-    <ClCompile Include="src\MockData.cpp" />
     <ClCompile Include="src\WeightCalculator.cpp" />
     <ClCompile Include="src\PathFinder.cpp" />
     <ClCompile Include="src\Engine.cpp" />
@@ -122,6 +122,10 @@
   <ItemGroup>
     <ClInclude Include="..\..\POEFixer\plugin_sdk\PluginAbi.h" />
     <ClInclude Include="..\..\POEFixer\plugin_sdk\PluginSDK.h" />
+    <ClInclude Include="src\HotkeyEdge.h" />
+    <ClInclude Include="src\PathArrows.h" />
+    <ClInclude Include="src\SettingsFile.h" />
+    <ClInclude Include="src\TrialClock.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets"></ImportGroup>

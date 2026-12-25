@@ -4,8 +4,7 @@
 
 namespace sekhema {
 
-// Per-room base added to every ScoreRoom result. It keeps a single room's score
-// positive for the 0..10 display normalization, but it is NOT a weight: it must be
+// Per-room base added to every ScoreRoom result. It is NOT a weight: it must be
 // removed before summing scores along a path, otherwise a longer branch wins on
 // room-count alone (1e6 per extra room) and the configured weights stop mattering.
 inline constexpr double kRoomScoreBase = 1000000.0;
@@ -16,28 +15,24 @@ struct SekhemaRoom {
     std::string roomType;     // "Hourglass","Chalice","Escape","Ritual","Gauntlet","Boss",""
     std::string affliction;   // display name; "" if none
     std::string reward;       // "Boon","Large Fountain","Merchant",...; "" if none
-    int   rewardValue = 0;    // e.g. +200 (display only)
     std::vector<int> connections; // indices into the NEXT layer
-    double score     = 0.0;   // raw weight (engine fills; mock supplies directly)
-    double normScore = 0.0;   // 0..10 normalized, for display
-    double pathScore = 0.0;   // best onward path value from here, weights only/base-free (PathFinder)
+    double score     = 0.0;   // kRoomScoreBase plus the weights (ScoreRoom)
+    double pathScore = 0.0;   // the weights along the best way onward, this room's included, without the bases
     Risk   risk      = Risk::None;
     bool   onBestPath= false;
-    bool   isChosen  = false;   // player has walked into this room (== Choices[layer])
-    // room widget screen rect (filled by the reader in Phase 3; 0 in mock)
-    float sx = 0, sy = 0, sw = 0, sh = 0; bool screenValid = false;
+    bool   isChosen  = false;   // the committed choice of its layer
 };
 
 struct SekhemaFloor {
     std::vector<std::vector<SekhemaRoom>> layers; // layers[layer][room]
-    int  playerLayer = 0;
-    int  playerRoom  = 0;
-    bool valid       = false;       // >=1 room classified (known type/affliction/reward)
-    bool structurePresent = false;  // layer graph resolved (>=2 layers) even with NO known room
-                                     // content — a live trial whose rooms are hidden on the map
-                                     // (relic "The Burden of Leadership") is still recognized here
-    int  classifiedRooms  = 0;      // count of classified rooms (== the old validity count)
-    std::string floorTileset;   // "Caverns"/"Ruins"/"Depths"/"Abyss" ("" until classified)
+    int  playerLayer = 0;       // -1 before the first choice
+    int  playerRoom  = 0;       // -1 while not known
+    bool valid       = false;       // at least one room is classified: room advice makes sense
+    bool structurePresent = false;  // the layer graph resolved (>= 2 layers), rooms known or not:
+                                     // the relic "The Burden of Leadership" hides the contents of
+                                     // a live trial's rooms
+    int  classifiedRooms  = 0;      // rooms with a known type, affliction or reward
+    std::string floorTileset;   // "Caverns"/"Ruins"/"Depths"/"Abyss", "" until a room type is known
 
     const SekhemaRoom* CurrentRoom() const {
         if (playerLayer < 0 || playerLayer >= (int)layers.size()) return nullptr;
@@ -46,8 +41,7 @@ struct SekhemaFloor {
         return &L[playerRoom];
     }
 
-    // The live choices: next-layer rooms reachable from the current room, or —
-    // before the first choice (playerLayer < 0) — the entrance (layer 0) rooms.
+    // The next-layer rooms reachable from the current room; before the first choice layer 0.
     std::vector<const SekhemaRoom*> Choices() const {
         std::vector<const SekhemaRoom*> out;
         if (playerLayer < 0) {
@@ -67,14 +61,13 @@ struct SekhemaFloor {
 };
 
 struct SekhemaResources {
-    int   honourCurrent = 0, honourMax = 0;
-    float honourPct     = 0.0f;
+    int   honourCurrent = 0, honourMax = 0;   // honourMax 0: not known
+    float honourPct     = 0.0f;               // of honourMax, 0..100
     int   sacredWater   = 0;
     int   keysBronze = 0, keysSilver = 0, keysGold = 0;
     bool  valid = false;
 };
 
-// Player build defenses — drives the build-aware affliction scoring.
 struct PlayerDefenses {
     int  armour = 0, evasion = 0, energyShield = 0, life = 0;
     bool hasQueenOfTheForest = false;

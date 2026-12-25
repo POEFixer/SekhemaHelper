@@ -12,7 +12,6 @@ namespace sekhema {
 
 static void DrawResources(const Theme& th, const SekhemaResources& res) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    // Honour bar
     ImGui::TextUnformatted(I18n::Tr("dashboard_honour"));
     ImVec2 p = ImGui::GetCursorScreenPos();
     float w = ImGui::GetContentRegionAvail().x;
@@ -28,7 +27,6 @@ static void DrawResources(const Theme& th, const SekhemaResources& res) {
     ImVec2 ts = ImGui::CalcTextSize(buf);
     dl->AddText(ImVec2(p.x + (w - ts.x) * 0.5f, p.y + (h - ts.y) * 0.5f), th.text, buf);
     ImGui::Dummy(ImVec2(w, h));
-    // Water + keys
     Show(I18n::TrF("dashboard_water", { { "count", Num("%d", res.sacredWater) } }));
     ImGui::SameLine(0, ImGui::GetFontSize() * 1.5f);
     Show(I18n::TrF("dashboard_keys", { { "bronze", Num("%d", res.keysBronze) },
@@ -43,15 +41,11 @@ static void DrawChoiceRow(const Theme& th, const SekhemaRoom& room, bool best, f
     ImVec2 p0 = ImGui::GetCursorScreenPos();
     float w = ImGui::GetContentRegionAvail().x;
 
-    // reward (+value) detail line
     std::string detail;
-    if (!room.reward.empty()) {
-        detail = RewardName(room.reward);
-        if (room.rewardValue) { char b[24]; std::snprintf(b, sizeof(b), " +%d", room.rewardValue); detail += b; }
-    }
+    if (!room.reward.empty()) detail = RewardName(room.reward);
 
-    // Content on channel 1; the highlight background (channel 0) is drawn behind
-    // the MEASURED content with symmetric top/bottom padding.
+    // The content goes to channel 1, so the highlight can be drawn behind it (channel 0) once
+    // its height is known.
     dl->ChannelsSplit(2);
     dl->ChannelsSetCurrent(1);
     ImGui::SetCursorScreenPos(ImVec2(p0.x + pad + 2.0f, p0.y + pad));
@@ -61,7 +55,7 @@ static void DrawChoiceRow(const Theme& th, const SekhemaRoom& room, bool best, f
         const std::string title = std::string(best ? ">> " : "") +
             (room.roomType.empty() ? std::string(I18n::Tr("dashboard_room")) : RoomTypeName(room.roomType));
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(best ? th.accent : th.text), "%s", title.c_str());
-        // score, right-aligned (manual draw so it doesn't affect the group bounds)
+        // Drawn by hand: a right-aligned item would widen the group.
         char sc[16]; std::snprintf(sc, sizeof(sc), "%.1f", displayScore);
         float scW = ImGui::CalcTextSize(sc).x;
         dl->AddText(ImVec2(p0.x + w - pad - 4.0f - scW, titlePos.y),
@@ -112,10 +106,8 @@ void DrawDashboard(const PluginSDK::OverlayService& overlay, const SekhemaFloor&
     if (!settings.dashboardVisible) return;
     Theme th = MakeTheme();
 
-    // The host places the window, remembers its place in and out of the game and
-    // draws its gear menu (lock, Game overlay mode, reset, close). dashboardPos
-    // only seeds its store once. The title-bar X and the gear's Close clear
-    // dashboardVisible.
+    // The host places the window, remembers its place in and out of the game and draws its gear
+    // menu. The title-bar X and the menu's Close clear dashboardVisible.
     PluginSDK::InfoWindowOptions o;
     o.id = "dashboard";
     o.title = "SekhemaHelper";
@@ -129,20 +121,17 @@ void DrawDashboard(const PluginSDK::OverlayService& overlay, const SekhemaFloor&
         if (res.valid) DrawResources(th, res);
 
         if (!floor.structurePresent) {
-            // Reachable only inside a Sanctum_N zone (the caller gates on that)
-            // while the Trial-Map panel hasn't structurally resolved yet.
+            // In a Sanctum_N zone (the caller gates on that) whose floor has not resolved yet.
             ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(th.textDim), "%s", I18n::Tr("dashboard_resolving"));
         } else if (!floor.valid) {
-            // Trial floor detected, but its rooms are hidden on the Trial Map
-            // (relic "The Burden of Leadership"). Resources (above) still work;
-            // room identities reveal as you enter them.
+            // Every room is hidden (Model.h structurePresent).
             ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(th.textDim), "%s", I18n::Tr("dashboard_rooms_hidden"));
             ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(th.textDim), "%s", I18n::Tr("dashboard_rooms_hidden_hint"));
         } else {
             ImGui::TextUnformatted(I18n::Tr("dashboard_next_room"));
             auto choices = floor.Choices();
-            // Score each choice by its path value to the boss (so the highlighted
-            // best-path room is the highest number), normalized among the choices.
+            // Shown is the path value to the boss, scaled to 0..10 among the choices, so the
+            // highlighted room has the highest number; not the room's own score.
             double lo = 1e300, hi = -1e300;
             for (auto* c : choices) {
                 if (c->pathScore < lo) lo = c->pathScore;

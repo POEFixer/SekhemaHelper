@@ -1,10 +1,9 @@
 #pragma once
-// PlayerStats.h — read the player's defenses for the build-aware affliction model.
+// PlayerStats.h — the player's defences for the build-aware affliction weights.
 #include "Model.h"
 #include "../../../POEFixer/plugin_sdk/PluginSDK.h"
 
 namespace sekhema {
-// Armour/Evasion/ES/Life (+ Queen of the Forest) via the player's Stats
-// component. Zeroed if the player / Stats component isn't available.
-PlayerDefenses ReadDefenses(const PluginSDK::Context* ctx);
+// From the player's Stats component; all zero without one.
+PlayerDefenses ReadDefenses(const PluginSDK::Context* ctx, const PluginSDK::Entity& player);
 }

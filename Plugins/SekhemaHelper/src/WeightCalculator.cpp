@@ -26,8 +26,8 @@ double RoomTypeWeight(const std::string& roomType, const WeightProfile& p) {
     return TableWeight(p.roomTypeWeights, roomType);
 }
 
-// Returns a dynamic (build-aware) weight for the stat-removal curses, or
-// std::nullopt to fall back to the table value.
+// The weight of a curse whose harm depends on the player's build; nullopt: the table's.
+// IsBuildAwareAffliction and MakeDefaultProfile name the same curses.
 static std::optional<double> DynamicAffliction(const std::string& name,
                                                 const PlayerDefenses& d) {
     const double K = 5000.0;
@@ -56,10 +56,10 @@ bool IsBuildAwareAffliction(const std::string& name) {
 double RewardWeight(const std::string& reward, const WeightProfile& p, const SekhemaResources& r) {
     double base = TableWeight(p.rewardWeights, reward);
     if (!r.valid) return base;
-    const double SUPPRESS = 300.0; // soft penalty, not a ban
-    auto contains = [&](const char* s){ return reward.find(s) != std::string::npos; };
-    if (contains("Merchant") && r.sacredWater < (int)p.avoidMerchantBelowWater) base -= SUPPRESS;
-    if (contains("Honour")   && r.honourPct  > p.avoidHonourAbovePct)           base -= SUPPRESS;
+    const double SUPPRESS = 300.0;   // a penalty, not a ban
+    if (reward == "Merchant" && r.sacredWater < (int)p.avoidMerchantBelowWater) base -= SUPPRESS;
+    // The plain Honour shrine only: "Honour Galai" gives a Boon and a cleansing besides.
+    if (reward == "Honour"   && r.honourPct  > p.avoidHonourAbovePct)           base -= SUPPRESS;
     return base;
 }
 

@@ -1,8 +1,7 @@
 #pragma once
-// TimerOverlay.h — compact run / floor / room timer window (default on,
-// draggable, theme-aware; visible only in-trial + a short post-run linger).
-// An informational window of the host (ctx()->Overlay) with its gear menu; its
-// Close clears s.timerOverlayEnabled.
+// TimerOverlay.h — the run / floor / room timer window, shown in a trial and for a short while
+// after a completed run. An informational window of the host (ctx()->Overlay), which places it
+// and draws its gear menu; the menu's Close clears s.timerOverlayEnabled.
 #include "../../../POEFixer/plugin_sdk/PluginSDK.h"
 #include "RunTracker.h"
 #include "Settings.h"

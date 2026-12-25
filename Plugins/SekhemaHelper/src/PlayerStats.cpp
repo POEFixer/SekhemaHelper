@@ -3,16 +3,14 @@
 
 namespace sekhema {
 
-PlayerDefenses ReadDefenses(const PluginSDK::Context* ctx) {
+PlayerDefenses ReadDefenses(const PluginSDK::Context* ctx, const PluginSDK::Entity& player) {
     PlayerDefenses d;
     if (!ctx) return d;
 
-    PluginSDK::Entity player = ctx->Entities.GetPlayer();
     uintptr_t statsAddr = player.Components.Stats;
     if (!statsAddr) return d;
 
-    // Stat-dict keys are 1-based (spec Appendix C). A stat may appear in both the
-    // items and buff/action dicts, so accumulate.
+    // A stat can stand in both the items' and the buffs' / actions' dictionary: summed.
     auto stats = ctx->Components.EnumerateStats(statsAddr);
     for (const auto& s : stats) {
         switch (s.Key) {

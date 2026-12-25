@@ -67,6 +67,7 @@ inline std::string RoomTypeName(const std::string& english) {
 }
 
 inline std::string RewardName(const std::string& english) {
+    if (english == "Random") return RewardName("Honour Galai");   // its name in runs stored by 1.0.7 and older
     return TrOr(keys::Make(keys::kReward, english), english);
 }
 

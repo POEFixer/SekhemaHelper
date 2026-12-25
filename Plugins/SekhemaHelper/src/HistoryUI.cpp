@@ -17,7 +17,6 @@ static void FmtDurMs(int64_t ms, char* out, size_t n) {
                     (unsigned long long)sec, (unsigned long long)mil);
 }
 
-// Dim ✕ that turns red on hover — table-row delete affordance.
 static bool DeleteButton(const Theme& th) {
     ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(120, 40, 40, 160));
@@ -56,7 +55,8 @@ static void DrawRoomsTable(const std::vector<RunDatabase::RoomRow>& rooms, const
     }
     if (ImGui::BeginTable("rooms", 5,
             ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp)) {
-        // Fixed columns without a width fit their (translated) header and cells every frame.
+        // Fixed columns without a width fit their (translated) header and cells every frame; so
+        // in the runs table below.
         ImGui::TableSetupColumn("#",                                  ImGuiTableColumnFlags_WidthFixed);
         ImGui::TableSetupColumn(I18n::TrId("history_col_type"),       ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableSetupColumn(I18n::TrId("history_col_affliction"), ImGuiTableColumnFlags_WidthStretch);
@@ -91,8 +91,8 @@ static void DrawFloorsTable(RunDatabase& db, HistoryUIState& st, const Theme& th
         ImGui::PushID(static_cast<int>(f.id));
         const bool open = (st.expandedFloor == f.id);
         FmtDurMs(f.durationMs, dur, sizeof(dur));
-        // "Floor 2 · Ruins   01:23.456   (5 rooms)  boss" with the arrow and check glyphs;
-        // the row's id stays "###floor" in every language.
+        // "Floor 2 · Ruins   01:23.456   (5 rooms)  boss" with an arrow and a check glyph.
+        // "###floor" keeps the row's ImGui id the same in every language and state.
         std::string label = std::string(open ? "\xE2\x96\xBE " : "\xE2\x96\xB8 ") +
             I18n::TrF("history_floor", { { "number", Num("%d", f.floorNum) } }) + " \xC2\xB7 " +
             FloorName(f.floorName) + "   " + dur + "   (" +
@@ -112,7 +112,7 @@ static void DrawFloorsTable(RunDatabase& db, HistoryUIState& st, const Theme& th
     }
 }
 
-void DrawHistoryTab(RunDatabase& db, HistoryUIState& st) {
+void DrawHistoryTab(RunDatabase& db, HistoryUIState& st, int64_t liveRunId) {
     Theme th = MakeTheme();
 
     if (st.dirty) {
@@ -123,7 +123,6 @@ void DrawHistoryTab(RunDatabase& db, HistoryUIState& st) {
         st.dirty = false;
     }
 
-    // Stats strip
     {
         char best[32], avg[32];
         FmtDurMs(st.stats.bestMs, best, sizeof(best));
@@ -152,11 +151,9 @@ void DrawHistoryTab(RunDatabase& db, HistoryUIState& st) {
         return;
     }
 
-    // Runs table (expand rows into floors -> rooms)
     if (ImGui::BeginTable("runs", 6,
             ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH |
             ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_PadOuterX)) {
-        // Fixed columns without a width fit their (translated) header and cells every frame.
         ImGui::TableSetupColumn(I18n::TrId("history_col_date"),      ImGuiTableColumnFlags_WidthFixed);
         ImGui::TableSetupColumn(I18n::TrId("history_col_status"),    ImGuiTableColumnFlags_WidthFixed);
         ImGui::TableSetupColumn(I18n::TrId("history_col_duration"),  ImGuiTableColumnFlags_WidthFixed);
@@ -201,35 +198,45 @@ void DrawHistoryTab(RunDatabase& db, HistoryUIState& st) {
                 ImGui::TextUnformatted(r.charName.c_str());
 
             ImGui::TableNextColumn();
-            if (DeleteButton(th)) deleteId = r.id;
+            if (r.id != liveRunId && DeleteButton(th)) deleteId = r.id;
             ImGui::PopID();
         }
         ImGui::EndTable();
 
         if (deleteId >= 0) {
             db.DeleteRun(deleteId);
-            if (st.expandedRun == deleteId) { st.expandedRun = -1; st.floors.clear(); }
+            if (st.expandedRun == deleteId) {
+                st.expandedRun = -1; st.expandedFloor = -1;
+                st.floors.clear(); st.rooms.clear();
+            }
             st.dirty = true;
         }
     }
 
-    // Expanded run: floors (below the table so the layout stays simple)
     if (st.expandedRun >= 0) {
         ImGui::Separator();
         DrawFloorsTable(db, st, th);
     }
 
-    // Clear-all with inline confirm (no modal — overlay-mode clickthrough trap)
+    // Confirmed inline, never by a modal popup: over the game a modal can stay unclickable and
+    // block the menu.
     ImGui::Separator();
     if (!st.confirmClear) {
         if (ImGui::Button(I18n::TrId("history_clear"))) st.confirmClear = true;
     } else {
+        if (liveRunId >= 0) {
+            ImGui::PushStyleColor(ImGuiCol_Text, th.textDim);
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextUnformatted(I18n::Tr("history_clear_keeps_current"));
+            ImGui::PopTextWrapPos();
+            ImGui::PopStyleColor();
+        }
         ImGui::PushStyleColor(ImGuiCol_Text, th.riskSevere);
         ImGui::TextUnformatted(I18n::Tr("history_clear_confirm"));
         ImGui::PopStyleColor();
         ImGui::SameLine();
         if (ImGui::Button(I18n::TrId("history_delete_all"))) {
-            db.ClearAll();
+            db.ClearAll(liveRunId);
             st.expandedRun = -1; st.expandedFloor = -1;
             st.floors.clear(); st.rooms.clear();
             st.dirty = true;

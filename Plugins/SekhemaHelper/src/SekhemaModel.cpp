@@ -11,19 +11,15 @@ SekhemaFloor SekhemaReader::Read(uintptr_t panelAddr, const PluginSDK::Context* 
     SekhemaFloor floor;
     if (!ctx || !panelAddr) return floor;
 
-    // Floor header via the host Sekhema service: FloorData resolution (direct
-    // panel pointer -> UI-parent fallback) plus the per-run dynamic state
-    // (choices/counter), captured atomically in one call. {valid=false} covers
-    // off-Trial nodes AND transient mid-free ticks that used to yield a torn
-    // skeleton — the caller's structural debounce absorbs the latter.
+    // Not valid: no trial floor here, or the floor object is being replaced or cannot be read
+    // right now. Nothing smooths that over: this tick's snapshot has no floor.
     const PluginSDK::SekhemaFloor hdr = ctx->Sekhema.GetFloor(panelAddr);
     if (!hdr.valid) return floor;
-    // roomCounts/choices carry exactly one entry per host-validated layer.
+    // roomCounts and choices both have one entry per layer.
     const int layerCount = static_cast<int>(hdr.roomCounts.size());
     if (layerCount <= 0) return floor;
 
-    // 1) Build the layered room graph (immutable per floor, so the separate
-    //    Rooms() call cannot tear against the header).
+    // The graph never changes within a floor, so this second call cannot tear against the header.
     floor.layers.resize(static_cast<size_t>(layerCount));
     for (const PluginSDK::SekhemaRoom& r : ctx->Sekhema.Rooms(panelAddr)) {
         if (r.layer < 0 || r.layer >= layerCount) continue;
@@ -31,8 +27,12 @@ SekhemaFloor SekhemaReader::Read(uintptr_t panelAddr, const PluginSDK::Context* 
         room.connections = r.connections;   // next-layer indices
         floor.layers[static_cast<size_t>(r.layer)].push_back(std::move(room));
     }
+    // Every room the header counts, or no floor at all this time (the reads of one call can be
+    // refused while the other's were not).
+    for (int li = 0; li < layerCount; ++li)
+        if (static_cast<int>(floor.layers[static_cast<size_t>(li)].size()) != hdr.roomCounts[static_cast<size_t>(li)])
+            return SekhemaFloor{};
 
-    // 2) Choices + Counter -> player position + chosen marks.
     const int choicesMade = hdr.counter & 7;
     for (int li = 0; li < layerCount; ++li) {
         uint8_t ch = hdr.choices[static_cast<size_t>(li)];
@@ -47,8 +47,7 @@ SekhemaFloor SekhemaReader::Read(uintptr_t panelAddr, const PluginSDK::Context* 
         floor.playerRoom = (ch == 0xFF) ? -1 : static_cast<int>(ch);
     }
 
-    // 3) Content entries -> classify each (layer, room). Target indices are
-    //    delivered as read — bounds-check against the graph before joining.
+    // The host delivers an entry's layer and room index as read: checked against the graph here.
     for (const PluginSDK::SekhemaContentEntry& e : ctx->Sekhema.Content(panelAddr)) {
         if (e.layer < 0 || e.layer >= static_cast<int>(floor.layers.size())) continue;
         if (e.roomIndex < 0 ||
@@ -58,23 +57,14 @@ SekhemaFloor SekhemaReader::Read(uintptr_t panelAddr, const PluginSDK::Context* 
             ClassifyFk(room, fk.tablePath, fk.rowId, fk.rowName, &floor.floorTileset);
     }
 
-    // A real Sekhema floor always has classified content (SanctumRooms entries).
-    // Requiring >=1 classified room rejects coincidental floor-pointer false
-    // positives that happen to resolve a [1,64] layer vector but aren't a trial
-    // floor.
     int classified = 0;
     for (const auto& layer : floor.layers)
         for (const auto& room : layer)
             if (!room.roomType.empty() || !room.affliction.empty() || !room.reward.empty())
                 ++classified;
 
-    // structurePresent: the trial-map graph resolved (>=2 layers: entrance -> ...
-    // -> boss). Kept distinct from `valid` so a floor whose room CONTENTS are
-    // hidden (relic "The Burden of Leadership": "Rooms are unknown on the Trial
-    // Map") is still recognized as a live trial — the plugin renders the
-    // topology/resources/route and fills room identities in as they get revealed,
-    // instead of concluding "no trial here" and permanently standing down for the
-    // whole floor (a floor is one zone). `valid` still gates room-content advice.
+    // A graph alone is enough for a trial floor only inside a Sanctum zone (FindTrialPanel): any
+    // UI element's pointer can resolve a plausible layer vector by chance, a classified room not.
     floor.structurePresent = (layerCount >= 2);
     floor.classifiedRooms  = classified;
     floor.valid            = (classified > 0);

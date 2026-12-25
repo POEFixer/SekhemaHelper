@@ -1,15 +1,14 @@
 #pragma once
-// SekhemaModel.h — walk the live FloorData room graph from the trial map panel.
+// SekhemaModel.h — the live trial floor (room graph, choices, contents) of a trial map panel.
 #include "Model.h"
 #include "../../../POEFixer/plugin_sdk/PluginSDK.h"
 
 namespace sekhema {
 
 struct SekhemaReader {
-    // Walk the FloorData reachable from the SekhemasTrialMapPanel UI element,
-    // via the host's ctx->Sekhema service (offsets + fail-closed bounds live
-    // host-side). Returns {valid=false} when no FloorData resolves (off-Trial /
-    // drifted offsets) — never throws, never crashes the host.
+    // Reads through ctx->Sekhema, which holds the offsets and their fail-closed bounds. An empty
+    // floor (structurePresent and valid false) when no floor resolves: no trial panel, offsets a
+    // patch moved, or refused reads.
     static SekhemaFloor Read(uintptr_t panelAddr, const PluginSDK::Context* ctx);
 };
 

@@ -1,19 +1,12 @@
 #pragma once
-// MemoryLayout.h — the plugin's remaining game-data constants. The raw memory
-// offsets that used to live here (FloorData walk, DAT FK fields, StateMachine
-// bytes, UI-leaf StringId) moved host-side: GameLibrary offset headers read via
-// ctx->Sekhema / ctx->Ui (core/sekhema/SekhemaTrialReader). On a client patch,
-// fix offsets THERE — the host reader keeps the fail-closed bounds. What stays
-// plugin-side is pure policy: the player stat dictionary keys the build-aware
-// affliction scoring matches against ctx->Entities stat enumeration.
+// MemoryLayout.h — the player stat keys of the build-aware affliction scoring (PlayerStats.cpp).
+// The trial's memory offsets are the host's (behind ctx->Sekhema: core/sekhema/SekhemaTrialReader).
 
 namespace sekhema {
 namespace layout {
 
-// ── Player stat dictionary keys (1-based; spec Appendix C) ────────────────────
-// Runtime stat id = Stats.dat row + 1, re-derived by the stat's Id after every patch
-// (tools/plugin_stat_ids/check.py holds them to the table). PoE2 1.0.1 (23.12.2026 unpack);
-// the last one was 9337 on 1.0.
+// A key is the stat's Stats.dat row + 1. Most patches insert rows: re-derived by the stat's Id
+// after every patch (tools/plugin_stat_ids/check.py holds them to the table). Values of PoE2 1.0.1.
 constexpr int Stat_Armour              = 236;    // armour, Stats row 235 + 1
 constexpr int Stat_MaximumLife         = 240;    // maximum_life, Stats row 239 + 1
 constexpr int Stat_MaximumEnergyShield = 242;    // maximum_energy_shield, Stats row 241 + 1

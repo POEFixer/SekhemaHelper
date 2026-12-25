@@ -2,8 +2,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <queue>
+#include <utility>
 
 namespace sekhema {
 
@@ -13,19 +15,8 @@ static const float OD[8] = { 1.0f, 1.41421356f, 1.0f, 1.41421356f,
                              1.0f, 1.41421356f, 1.0f, 1.41421356f };
 static constexpr float kInf = std::numeric_limits<float>::infinity();
 
-// One target's Dijkstra result over the region's sealed coarse grid, restricted
-// to the player's component (inRoom) — fields stay room-sized on the huge
-// shared floor map. dist[cell] = walk distance to the target; dir[cell] = 1..8
-// step toward the target (0 = target/unreachable). Radar PathFinder's scheme.
-struct Field {
-    std::vector<float> dist;
-    std::vector<uint8_t> dir;
-    GridPoint target{};            // coarse, snapped
-    bool valid = false;
-};
-
-// Spiral-snap a coarse point to the nearest in-room walkable cell.
-static bool SnapToRoom(const RoomRegion& rg, GridPoint& p, int maxR = 6) {
+// Moves `p` to the nearest in-room cell; false when none is within `maxR`.
+static bool SnapToRoom(const RoomRegion& rg, GridPoint& p, int maxR) {
     if (rg.CoarseInRoom(p)) return true;
     for (int r = 1; r <= maxR; ++r)
         for (int dy = -r; dy <= r; ++dy)
@@ -37,74 +28,87 @@ static bool SnapToRoom(const RoomRegion& rg, GridPoint& p, int maxR = 6) {
     return false;
 }
 
-static Field BuildField(const RoomRegion& rg, GridPoint targetCoarse, int snapR) {
-    Field f;
-    f.target = targetCoarse;
-    if (!SnapToRoom(rg, f.target, snapR)) return f;
+void RoutePlanner::TakeRegion(const RoomRegion& rg, uint64_t regionId) {
+    if (m_hasRegion && m_regionId == regionId) return;
+    m_fields.clear();
+    m_hasRegion = true;
+    m_regionId = regionId;
+    int x0 = rg.cw, y0 = rg.ch, x1 = -1, y1 = -1;
+    for (int y = 0; y < rg.ch; ++y)
+        for (int x = 0; x < rg.cw; ++x) {
+            if (rg.inRoom[static_cast<size_t>(y) * rg.cw + x] == 0) continue;
+            x0 = std::min(x0, x); x1 = std::max(x1, x);
+            y0 = std::min(y0, y); y1 = y;
+        }
+    m_boxX = x0; m_boxY = y0;
+    m_boxW = std::max(0, x1 - x0 + 1);
+    m_boxH = std::max(0, y1 - y0 + 1);
+}
 
-    const int cells = rg.cw * rg.ch;
-    f.dist.assign(static_cast<size_t>(cells), kInf);
+void RoutePlanner::BuildField(const RoomRegion& rg, Field& f) const {
+    const auto inRoom = [&](int x, int y) {
+        return static_cast<unsigned>(x) < static_cast<unsigned>(m_boxW) &&
+               static_cast<unsigned>(y) < static_cast<unsigned>(m_boxH) &&
+               rg.inRoom[static_cast<size_t>(y + m_boxY) * rg.cw + (x + m_boxX)] != 0;
+    };
+    const size_t cells = static_cast<size_t>(m_boxW) * m_boxH;
+    f.dist.assign(cells, kInf);
 
     using QE = std::pair<float, int>;
     std::priority_queue<QE, std::vector<QE>, std::greater<QE>> pq;
-    const int tIdx = f.target.y * rg.cw + f.target.x;
+    const int tIdx = Cell(f.target);
     f.dist[tIdx] = 0.0f;
     pq.push({ 0.0f, tIdx });
-
     while (!pq.empty()) {
         const float d = pq.top().first;
         const int uIdx = pq.top().second;
         pq.pop();
         if (d > f.dist[uIdx]) continue;
-        const int ux = uIdx % rg.cw, uy = uIdx / rg.cw;
+        const int ux = uIdx % m_boxW, uy = uIdx / m_boxW;
         for (int i = 0; i < 8; ++i) {
             const int nx = ux + OX[i], ny = uy + OY[i];
-            if (static_cast<unsigned>(nx) >= static_cast<unsigned>(rg.cw) ||
-                static_cast<unsigned>(ny) >= static_cast<unsigned>(rg.ch)) continue;
-            const int nIdx = ny * rg.cw + nx;
-            if (rg.inRoom[nIdx] == 0) continue;          // room component only
+            if (!inRoom(nx, ny)) continue;
+            const int nIdx = ny * m_boxW + nx;
             const float nd = d + OD[i];
             if (nd < f.dist[nIdx]) { f.dist[nIdx] = nd; pq.push({ nd, nIdx }); }
         }
     }
 
-    f.dir.assign(static_cast<size_t>(cells), 0);
-    for (int y = 0; y < rg.ch; ++y)
-        for (int x = 0; x < rg.cw; ++x) {
-            const int idx = y * rg.cw + x;
+    f.dir.assign(cells, 0);
+    for (int y = 0; y < m_boxH; ++y)
+        for (int x = 0; x < m_boxW; ++x) {
+            const int idx = y * m_boxW + x;
             if (f.dist[idx] == kInf) continue;
             float best = f.dist[idx];
             int bestDir = 0;
             for (int i = 0; i < 8; ++i) {
                 const int nx = x + OX[i], ny = y + OY[i];
-                if (static_cast<unsigned>(nx) >= static_cast<unsigned>(rg.cw) ||
-                    static_cast<unsigned>(ny) >= static_cast<unsigned>(rg.ch)) continue;
-                const float nd = f.dist[ny * rg.cw + nx];
+                if (static_cast<unsigned>(nx) >= static_cast<unsigned>(m_boxW) ||
+                    static_cast<unsigned>(ny) >= static_cast<unsigned>(m_boxH)) continue;
+                const float nd = f.dist[ny * m_boxW + nx];
                 if (nd < best) { best = nd; bestDir = i + 1; }
             }
             f.dir[idx] = static_cast<uint8_t>(bestDir);
         }
-    f.valid = true;
-    return f;
 }
 
-static float FieldDistAt(const RoomRegion& rg, const Field& f, GridPoint fromCoarse) {
-    if (!f.valid) return kInf;
-    GridPoint p = fromCoarse;
-    if (!SnapToRoom(rg, p, 6)) return kInf;
-    return f.dist[p.y * rg.cw + p.x];
+// The field of the in-room cell nearest `target`; nullptr when none is within `snapRadius`.
+const RoutePlanner::Field* RoutePlanner::FieldFor(const RoomRegion& rg, GridPoint target, int snapRadius) {
+    if (!SnapToRoom(rg, target, snapRadius)) return nullptr;
+    Field& f = m_fields[Cell(target)];
+    if (f.dist.empty()) {
+        f.target = target;
+        BuildField(rg, f);
+    }
+    f.plan = m_plan;
+    return &f;
 }
 
-// Walk `f.dir` from `fromCoarse` to the field's target, appending RAW points.
-static bool WalkField(const RoomRegion& rg, const Field& f, GridPoint fromCoarse,
-                      std::vector<GridPoint>& out) {
-    if (!f.valid) return false;
-    GridPoint cur = fromCoarse;
-    if (!SnapToRoom(rg, cur, 6)) return false;
-    if (f.dist[cur.y * rg.cw + cur.x] == kInf) return false;
-    int guard = rg.cw * rg.ch + 8;
+// Walk `f.dir` from the in-room cell `cur` to the field's target, appending RAW points.
+bool RoutePlanner::Walk(const RoomRegion& rg, const Field& f, GridPoint cur, std::vector<GridPoint>& out) const {
+    int guard = m_boxW * m_boxH + 8;
     while (!(cur.x == f.target.x && cur.y == f.target.y) && guard-- > 0) {
-        const uint8_t d = f.dir[cur.y * rg.cw + cur.x];
+        const uint8_t d = f.dir[Cell(cur)];
         if (d == 0) break;
         cur = { cur.x + OX[d - 1], cur.y + OY[d - 1] };
         out.push_back(rg.ToRawCenter(cur));
@@ -112,146 +116,120 @@ static bool WalkField(const RoomRegion& rg, const Field& f, GridPoint fromCoarse
     return cur.x == f.target.x && cur.y == f.target.y;
 }
 
-PlannedRoute PlanCrystalRoute(const RoomRegion& rg, GridPoint playerRaw,
-                              const std::vector<GridPoint>& crystalsRaw,
-                              const GridPoint* door) {
-    PlannedRoute out;
-    if (crystalsRaw.empty()) return out;
-
-    if (!rg.valid) {
-        // No grid: straight fallback in the crystals' given order.
-        out.polyline.push_back(playerRaw);
-        for (const auto& c : crystalsRaw) { out.polyline.push_back(c); out.stops.push_back(c); }
-        if (door) { out.hasDoor = true; out.doorPoint = *door; out.polyline.push_back(*door); }
-        return out;
-    }
-
-    GridPoint playerC = rg.ToCoarse(static_cast<float>(playerRaw.x),
-                                    static_cast<float>(playerRaw.y));
-    if (!SnapToRoom(rg, playerC, 6)) {
-        out.polyline.push_back(playerRaw);
-        for (const auto& c : crystalsRaw) { out.polyline.push_back(c); out.stops.push_back(c); }
-        return out;
-    }
-
-    // Build one field per reachable crystal (+ door). Crystals sit on props, so
-    // snap generously (8 coarse cells); the door cell is sealed by RoomRegion,
-    // so its snap lands on the near, in-room side of the doorway — exactly the
-    // "walk up to the door" terminal we want.
-    struct Target { GridPoint raw; Field field; };
-    std::vector<Target> ts;
-    ts.reserve(crystalsRaw.size());
-    bool dropped = false;
-    for (const auto& c : crystalsRaw) {
-        Target t;
-        t.raw = c;
-        // Snap radius 4: enough for a crystal pedestal's unwalkable footprint,
-        // small enough not to leak through a thin wall into another pocket.
-        t.field = BuildField(rg, rg.ToCoarse(static_cast<float>(c.x), static_cast<float>(c.y)), 4);
-        if (t.field.valid && FieldDistAt(rg, t.field, playerC) != kInf)
-            ts.push_back(std::move(t));
-        else
-            dropped = true;
-    }
-    if (ts.empty()) {
-        out.polyline.push_back(playerRaw);
-        for (const auto& c : crystalsRaw) { out.polyline.push_back(c); out.stops.push_back(c); }
-        return out;
-    }
-
-    Field doorField;
-    if (door) {
-        // Generous snap: the terminal may be a pedestal TILE anchor sitting
-        // well BEHIND the sealed gate — land on the nearest in-room cell (the
-        // gate's near side) so the route still walks up to the exit.
-        doorField = BuildField(rg, rg.ToCoarse(static_cast<float>(door->x),
-                                               static_cast<float>(door->y)), 16);
-        if (doorField.valid && FieldDistAt(rg, doorField, playerC) != kInf) {
-            out.hasDoor = true;
-            out.doorPoint = *door;
-        }
-    }
-
-    // Pairwise walk distances: d(i,j) = field_j.dist[target_i].
-    const int n = static_cast<int>(ts.size());
-    std::vector<float> dPlayer(n);                       // player -> i
-    std::vector<std::vector<float>> dd(n, std::vector<float>(n, 0.0f));
-    std::vector<float> dDoor(n, 0.0f);                   // i -> door
-    for (int i = 0; i < n; ++i) {
-        dPlayer[i] = FieldDistAt(rg, ts[i].field, playerC);
-        for (int j = 0; j < n; ++j)
-            if (i != j) dd[i][j] = FieldDistAt(rg, ts[j].field, ts[i].field.target);
-        if (out.hasDoor) dDoor[i] = FieldDistAt(rg, doorField, ts[i].field.target);
-    }
-
-    // Visit order: exact Held-Karp (start = player, terminal = door when
-    // present) for n <= 12; nearest-neighbour by field distance beyond that.
+// Visit order: exact Held-Karp (start = player, terminal = door when `toDoor` has values) for
+// n <= 12; nearest-neighbour by walk distance beyond that. `between[i * n + j]` = walk i -> j.
+static std::vector<int> VisitOrder(const std::vector<float>& fromPlayer, const std::vector<float>& between,
+                                   const std::vector<float>& toDoor) {
+    const int n = static_cast<int>(fromPlayer.size());
     std::vector<int> order;
     if (n <= 12) {
         const int FULL = 1 << n;
-        std::vector<std::vector<float>> dp(FULL, std::vector<float>(n, kInf));
-        std::vector<std::vector<int8_t>> par(FULL, std::vector<int8_t>(n, -1));
-        for (int i = 0; i < n; ++i) dp[static_cast<size_t>(1) << i][i] = dPlayer[i];
+        std::vector<float>  dp(static_cast<size_t>(FULL) * n, kInf);
+        std::vector<int8_t> par(static_cast<size_t>(FULL) * n, -1);
+        const auto at = [n](int mask, int i) { return static_cast<size_t>(mask) * n + i; };
+        for (int i = 0; i < n; ++i) dp[at(1 << i, i)] = fromPlayer[i];
         for (int mask = 1; mask < FULL; ++mask)
             for (int i = 0; i < n; ++i) {
-                if (!(mask & (1 << i)) || dp[mask][i] == kInf) continue;
+                const float d = dp[at(mask, i)];
+                if (!(mask & (1 << i)) || d == kInf) continue;
                 for (int j = 0; j < n; ++j) {
                     if (mask & (1 << j)) continue;
-                    const float nd = dp[mask][i] + dd[i][j];
-                    const int nm = mask | (1 << j);
-                    if (nd < dp[nm][j]) { dp[nm][j] = nd; par[nm][j] = static_cast<int8_t>(i); }
+                    const float nd = d + between[static_cast<size_t>(i) * n + j];
+                    const size_t to = at(mask | (1 << j), j);
+                    if (nd < dp[to]) { dp[to] = nd; par[to] = static_cast<int8_t>(i); }
                 }
             }
         int bestEnd = -1; float bestCost = kInf;
         for (int i = 0; i < n; ++i) {
-            if (dp[FULL - 1][i] == kInf) continue;
-            const float cost = dp[FULL - 1][i] + (out.hasDoor ? dDoor[i] : 0.0f);
+            if (dp[at(FULL - 1, i)] == kInf) continue;
+            const float cost = dp[at(FULL - 1, i)] + (toDoor.empty() ? 0.0f : toDoor[i]);
             if (cost < bestCost) { bestCost = cost; bestEnd = i; }
         }
-        if (bestEnd >= 0) {
-            int mask = FULL - 1, cur = bestEnd;
-            while (cur >= 0) {
-                order.push_back(cur);
-                const int p = par[mask][cur];
-                mask &= ~(1 << cur);
-                cur = p;
-            }
-            std::reverse(order.begin(), order.end());
+        for (int mask = FULL - 1, cur = bestEnd; cur >= 0; ) {
+            order.push_back(cur);
+            const int previous = par[at(mask, cur)];
+            mask &= ~(1 << cur);
+            cur = previous;
         }
+        std::reverse(order.begin(), order.end());
+        if (!order.empty()) return order;
     }
-    if (order.empty()) {                                  // greedy fallback
-        std::vector<bool> used(n, false);
-        float curBest; int curIdx; GridPoint curC = playerC;
-        std::vector<float> dCur = dPlayer;
-        for (int step = 0; step < n; ++step) {
-            curBest = kInf; curIdx = -1;
-            for (int i = 0; i < n; ++i)
-                if (!used[i] && dCur[i] < curBest) { curBest = dCur[i]; curIdx = i; }
-            if (curIdx < 0) break;
-            used[curIdx] = true;
-            order.push_back(curIdx);
-            curC = ts[curIdx].field.target;
-            for (int i = 0; i < n; ++i)
-                if (!used[i]) dCur[i] = FieldDistAt(rg, ts[i].field, curC);
-        }
+    std::vector<bool> used(n, false);
+    std::vector<float> from = fromPlayer;
+    for (int step = 0; step < n; ++step) {
+        float best = kInf; int next = -1;
+        for (int i = 0; i < n; ++i)
+            if (!used[i] && from[i] < best) { best = from[i]; next = i; }
+        if (next < 0) break;
+        used[next] = true;
+        order.push_back(next);
+        for (int i = 0; i < n; ++i) from[i] = between[static_cast<size_t>(next) * n + i];
+    }
+    return order;
+}
+
+PlannedRoute RoutePlanner::Plan(const RoomRegion& rg, uint64_t regionId, GridPoint playerRaw,
+                                const std::vector<GridPoint>& crystalsRaw, const GridPoint* door) {
+    PlannedRoute out;
+    if (crystalsRaw.empty()) return out;
+
+    const auto straight = [&] {   // no way to walk: the crystals in their given order
+        out.polyline.push_back(playerRaw);
+        for (const auto& c : crystalsRaw) { out.polyline.push_back(c); out.stops.push_back(c); }
+    };
+    if (!rg.valid) {
+        straight();
+        if (door) { out.hasDoor = true; out.doorPoint = *door; out.polyline.push_back(*door); }
+        return out;
+    }
+    const auto coarse = [&rg](GridPoint raw) { return rg.ToCoarse(static_cast<float>(raw.x), static_cast<float>(raw.y)); };
+    GridPoint playerC = coarse(playerRaw);
+    if (!SnapToRoom(rg, playerC, 6)) { straight(); return out; }
+
+    TakeRegion(rg, regionId);
+    ++m_plan;
+
+    // Snap radius 4 for a crystal: enough for its pedestal's unwalkable footprint, small enough
+    // not to take a crystal behind a thin wall for one of this room. The room is one component,
+    // so a target that snaps into it can be walked to from everywhere in it.
+    struct Target { GridPoint raw; const Field* field; };
+    std::vector<Target> ts;
+    ts.reserve(crystalsRaw.size());
+    for (const auto& c : crystalsRaw)
+        if (const Field* f = FieldFor(rg, coarse(c), 4)) ts.push_back({ c, f });
+    if (ts.empty()) { straight(); return out; }
+
+    // The door's cell is sealed, or the end is a pedestal well BEHIND the sealed gate: a
+    // generous snap lands on the gate's near side.
+    const Field* doorField = door ? FieldFor(rg, coarse(*door), 16) : nullptr;
+    if (doorField) { out.hasDoor = true; out.doorPoint = *door; }
+
+    const int n = static_cast<int>(ts.size());
+    std::vector<float> fromPlayer(n), between(static_cast<size_t>(n) * n, 0.0f), toDoor(doorField ? n : 0);
+    for (int i = 0; i < n; ++i) {
+        fromPlayer[i] = ts[i].field->dist[Cell(playerC)];
+        for (int j = 0; j < n; ++j)
+            if (i != j) between[static_cast<size_t>(i) * n + j] = ts[j].field->dist[Cell(ts[i].field->target)];
+        if (doorField) toDoor[i] = doorField->dist[Cell(ts[i].field->target)];
     }
 
-    // Assemble the polyline: player -> crystals in order (-> door), walking
-    // each leg through the leg target's direction field.
-    out.walkable = !dropped;
+    out.walkable = ts.size() == crystalsRaw.size();
     out.polyline.push_back(rg.ToRawCenter(playerC));
     GridPoint cur = playerC;
-    for (int oi : order) {
-        if (!WalkField(rg, ts[oi].field, cur, out.polyline)) out.walkable = false;
-        cur = ts[oi].field.target;
+    for (int oi : VisitOrder(fromPlayer, between, toDoor)) {
+        if (!Walk(rg, *ts[oi].field, cur, out.polyline)) out.walkable = false;
+        cur = ts[oi].field->target;
         out.stops.push_back(ts[oi].raw);
-        out.polyline.push_back(ts[oi].raw);               // touch the actual crystal
-        out.polyline.push_back(rg.ToRawCenter(cur));      // back on the walkable lattice
+        out.polyline.push_back(ts[oi].raw);               // to the crystal on its pedestal
+        out.polyline.push_back(rg.ToRawCenter(cur));      // and back to the walkable cell
     }
-    if (out.hasDoor) {
-        if (!WalkField(rg, doorField, cur, out.polyline)) out.walkable = false;
+    if (doorField) {
+        if (!Walk(rg, *doorField, cur, out.polyline)) out.walkable = false;
         out.polyline.push_back(out.doorPoint);
     }
+
+    // The fields of targets that are gone (collected crystals).
+    std::erase_if(m_fields, [this](const auto& entry) { return entry.second.plan != m_plan; });
     return out;
 }
 

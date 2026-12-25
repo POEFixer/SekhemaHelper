@@ -3,7 +3,6 @@
 
 namespace sekhema {
 
-// Raw 4-bit walkable read — game truth: even column = LOW nibble.
 static inline bool RawWalkable(const uint8_t* grid, int w, int h, std::size_t sizeBytes,
                                int x, int y) {
     if (static_cast<unsigned>(x) >= static_cast<unsigned>(w) ||
@@ -27,6 +26,15 @@ bool RoomRegion::Contains(float rawX, float rawY, int dilateCoarse) const {
     return false;
 }
 
+// How far (coarse cells) the player may stand from the nearest walkable cell.
+static constexpr int kPlayerSnap = 5;
+
+bool RoomRegion::Holds(float rawX, float rawY) const {
+    if (!valid || cut) return false;
+    const GridPoint c = ToCoarse(rawX, rawY);
+    return CoarseWalkable(c) ? CoarseInRoom(c) : Contains(rawX, rawY, kPlayerSnap);
+}
+
 RoomRegion BuildRoomRegion(const uint8_t* grid, int w, int h, std::size_t sizeBytes,
                            float playerX, float playerY,
                            const std::vector<DoorSeal>& doors,
@@ -48,9 +56,8 @@ RoomRegion BuildRoomRegion(const uint8_t* grid, int w, int h, std::size_t sizeBy
     const int cells = rg.cw * rg.ch;
     if (cells <= 0) return rg;
 
-    // Majority (>=50%) downsample — the radar PathFinder's rule. Hot loop
-    // (runs on region rebuilds): per raw row, walk the packed bytes directly
-    // instead of calling the bounds-checked per-cell reader millions of times.
+    // A coarse cell is walkable when at least half of its raw cells are, the radar PathFinder's
+    // rule. The packed bytes are read directly: more than a million raw cells per build.
     rg.walk.assign(static_cast<size_t>(cells), 0);
     std::vector<uint16_t> walkCnt(static_cast<size_t>(rg.cw), 0);
     std::vector<uint16_t> totCnt(static_cast<size_t>(rg.cw), 0);
@@ -63,7 +70,7 @@ RoomRegion BuildRoomRegion(const uint8_t* grid, int w, int h, std::size_t sizeBy
             for (int rx = x0; rx < x1 && rx < w; ++rx) {
                 const std::size_t idx = (rowBase + rx) >> 1;
                 if (idx >= sizeBytes) break;
-                const int shift = (rx & 1) ? 4 : 0;   // even column = LOW nibble
+                const int shift = (rx & 1) ? 4 : 0;
                 const int cx = (rx - x0) / gridSize;
                 ++totCnt[cx];
                 if (((grid[idx] >> shift) & 0xF) != 0) ++walkCnt[cx];
@@ -74,8 +81,6 @@ RoomRegion BuildRoomRegion(const uint8_t* grid, int w, int h, std::size_t sizeBy
             rowOut[cx] = (totCnt[cx] > 0 && walkCnt[cx] * 2 >= totCnt[cx]) ? 1 : 0;
     }
 
-    // Seal every CLOSED door: zero a disc of coarse cells over its gap so the
-    // flood cannot leak into the next pocket of the shared floor map.
     const int sealC = std::max(1, (sealRadiusRaw + gridSize - 1) / gridSize);
     for (const auto& d : doors) {
         if (!d.closed) continue;
@@ -88,18 +93,17 @@ RoomRegion BuildRoomRegion(const uint8_t* grid, int w, int h, std::size_t sizeBy
             }
     }
 
-    // Snap the player cell to walkable (spiral, radius 5) and flood-fill.
     GridPoint start = rg.ToCoarse(playerX, playerY);
     if (!rg.CoarseWalkable(start)) {
         bool found = false;
-        for (int r = 1; r <= 5 && !found; ++r)
+        for (int r = 1; r <= kPlayerSnap && !found; ++r)
             for (int dy = -r; dy <= r && !found; ++dy)
                 for (int dx = -r; dx <= r && !found; ++dx) {
                     if (std::max(std::abs(dx), std::abs(dy)) != r) continue;
                     GridPoint n{ start.x + dx, start.y + dy };
                     if (rg.CoarseWalkable(n)) { start = n; found = true; }
                 }
-        if (!found) return rg;   // player inside a fully sealed/unwalkable spot
+        if (!found) return rg;
     }
 
     rg.inRoom.assign(static_cast<size_t>(cells), 0);
@@ -112,6 +116,8 @@ RoomRegion BuildRoomRegion(const uint8_t* grid, int w, int h, std::size_t sizeBy
     while (!stack.empty()) {
         const int idx = stack.back(); stack.pop_back();
         const int ux = idx % rg.cw, uy = idx / rg.cw;
+        if ((ux == 0 && x0 > 0) || (uy == 0 && y0 > 0) || (ux == rg.cw - 1 && x1 < w) || (uy == rg.ch - 1 && y1 < h))
+            rg.cut = true;
         for (int i = 0; i < 8; ++i) {
             const int nx = ux + OX[i], ny = uy + OY[i];
             if (static_cast<unsigned>(nx) >= static_cast<unsigned>(rg.cw) ||

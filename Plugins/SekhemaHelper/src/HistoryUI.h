@@ -16,6 +16,7 @@ struct HistoryUIState {
     bool confirmClear = false;
 };
 
-void DrawHistoryTab(RunDatabase& db, HistoryUIState& st);
+// `liveRunId`: the run being recorded now (-1: none); it cannot be deleted.
+void DrawHistoryTab(RunDatabase& db, HistoryUIState& st, int64_t liveRunId);
 
 } // namespace sekhema

@@ -5,7 +5,7 @@
 namespace sekhema {
 
 struct Theme {
-    ImU32 accent, accentDim, surface, surfaceAlt, border, text, textDim;
+    ImU32 accent, accentDim, surfaceAlt, text, textDim;
     ImU32 riskNone, riskMinor, riskModerate, riskSevere, good;
 };
 
@@ -14,21 +14,18 @@ inline ImU32 MixU32(const ImVec4& a, const ImVec4& b, float t) {
     return ImGui::ColorConvertFloat4ToU32(c);
 }
 
-// Build the palette from the active host theme each frame so the plugin
-// tracks whichever of the host's 8 Fluent themes is selected.
+// From the host's current ImGui style: built every frame, so a theme change shows at once.
 inline Theme MakeTheme() {
     const ImGuiStyle& s = ImGui::GetStyle();
     auto col = [&](ImGuiCol id){ return s.Colors[id]; };
     Theme t;
     t.accent      = ImGui::ColorConvertFloat4ToU32(col(ImGuiCol_HeaderActive));
     t.accentDim   = ImGui::ColorConvertFloat4ToU32(col(ImGuiCol_Header));
-    t.surface     = ImGui::ColorConvertFloat4ToU32(col(ImGuiCol_WindowBg));
     t.surfaceAlt  = ImGui::ColorConvertFloat4ToU32(col(ImGuiCol_ChildBg).w > 0.01f
                         ? col(ImGuiCol_ChildBg) : col(ImGuiCol_FrameBg));
-    t.border      = ImGui::ColorConvertFloat4ToU32(col(ImGuiCol_Border));
     t.text        = ImGui::ColorConvertFloat4ToU32(col(ImGuiCol_Text));
     t.textDim     = ImGui::ColorConvertFloat4ToU32(col(ImGuiCol_TextDisabled));
-    // semantic triad — fixed hues, full alpha (legible on any theme bg)
+    // fixed colours, legible on every theme's background
     t.riskNone     = IM_COL32(120, 200, 120, 255);
     t.riskMinor    = IM_COL32(170, 210, 110, 255);
     t.riskModerate = IM_COL32(235, 180,  70, 255);
@@ -46,7 +43,7 @@ inline ImU32 RiskColor(const Theme& t, Risk r) {
     }
 }
 
-// Honour bar color: >60% green, 30-60% amber, <30% red (lerped).
+// Green from 60%, red below 30%, between them from red to amber.
 inline ImU32 HonourColor(float pct) {
     ImVec4 green(0.47f,0.78f,0.47f,1.f), amber(0.92f,0.70f,0.27f,1.f), red(0.88f,0.33f,0.33f,1.f);
     if (pct >= 60.0f) return ImGui::ColorConvertFloat4ToU32(green);

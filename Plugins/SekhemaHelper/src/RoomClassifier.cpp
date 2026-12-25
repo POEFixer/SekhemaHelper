@@ -9,13 +9,12 @@ void ClassifyFk(SekhemaRoom& room, const std::string& tablePath,
     if (tablePath.empty()) return;
 
     if (HasSubI(tablePath, "SanctumPersistentEffects")) {
-        // Room-imposed affliction. Canonicalize to the EN display name by the
-        // dat row Id — a localized client resolves a translated rowName, which
-        // would miss every EN-keyed weight table and the icon/desc catalog.
+        // The English name by the row Id: a localized client gives a translated rowName, which
+        // no weight table and no catalog entry knows.
         if (const char* en = AfflictionNameForRowId(rowId.c_str()))
             room.affliction = en;
         else if (!rowName.empty())
-            room.affliction = rowName;   // boon rows / unknown new rows: as-read
+            room.affliction = rowName;   // a row the catalog lacks (a boon, a new curse)
     } else if (HasSubI(tablePath, "SanctumRooms")) {
         if (rowId.empty()) return;
         if (outFloorTileset && outFloorTileset->empty()) {
@@ -30,7 +29,6 @@ void ClassifyFk(SekhemaRoom& room, const std::string& tablePath,
             if (!t.empty()) room.roomType = t;
         }
     }
-    // tables other than these two are ignored.
 }
 
 } // namespace sekhema

@@ -1,6 +1,7 @@
 #include "Settings.h"
 #include <nlohmann/json.hpp>   // resolves to lib/nlohmann/json.hpp via include dir
-#include <fstream>
+#include <algorithm>
+#include <cmath>
 
 using nlohmann::json;
 
@@ -12,12 +13,51 @@ WeightProfile* Settings::ActiveProfile() {
     return profiles.empty() ? nullptr : &profiles.front();
 }
 
-static json ColorToJson(const ImVec4& c) { return json::array({c.x, c.y, c.z, c.w}); }
-static ImVec4 JsonToColor(const json& j, ImVec4 def) {
-    if (j.is_array() && j.size() == 4)
-        return ImVec4(j[0].get<float>(), j[1].get<float>(), j[2].get<float>(), j[3].get<float>());
-    return def;
+// The typed reads below: a missing key or a value of another type keeps `def`.
+static bool GetBool(const json& o, const char* key, bool def) {
+    const auto it = o.find(key);
+    return it != o.end() && it->is_boolean() ? it->get<bool>() : def;
 }
+
+static float ToFloat(const json& v, float def, float lo, float hi) {
+    if (!v.is_number()) return def;
+    const double d = v.get<double>();
+    return std::isfinite(d) ? static_cast<float>(std::clamp<double>(d, lo, hi)) : def;
+}
+
+static float GetFloat(const json& o, const char* key, float def, float lo, float hi) {
+    const auto it = o.find(key);
+    return it != o.end() ? ToFloat(*it, def, lo, hi) : def;
+}
+
+static std::string GetString(const json& o, const char* key, const std::string& def) {
+    const auto it = o.find(key);
+    return it != o.end() && it->is_string() ? it->get<std::string>() : def;
+}
+
+static ImVec4 GetColor(const json& o, const char* key, const ImVec4& def) {
+    const auto it = o.find(key);
+    if (it == o.end() || !it->is_array() || it->size() != 4) return def;
+    return ImVec4(ToFloat((*it)[0], def.x, 0.0f, 1.0f), ToFloat((*it)[1], def.y, 0.0f, 1.0f),
+                  ToFloat((*it)[2], def.z, 0.0f, 1.0f), ToFloat((*it)[3], def.w, 0.0f, 1.0f));
+}
+
+static ImVec2 GetPoint(const json& o, const char* key, const ImVec2& def) {
+    const auto it = o.find(key);
+    if (it == o.end() || !it->is_array() || it->size() != 2) return def;
+    return ImVec2(ToFloat((*it)[0], def.x, -100000.0f, 100000.0f), ToFloat((*it)[1], def.y, -100000.0f, 100000.0f));
+}
+
+static std::map<std::string, float> GetWeights(const json& o, const char* key) {
+    std::map<std::string, float> out;
+    const auto it = o.find(key);
+    if (it == o.end() || !it->is_object()) return out;
+    for (const auto& [name, value] : it->items())
+        if (value.is_number()) out[name] = ToFloat(value, 0.0f, -kMaxWeight, kMaxWeight);
+    return out;
+}
+
+static json ColorToJson(const ImVec4& c) { return json::array({c.x, c.y, c.z, c.w}); }
 
 static json ProfileToJson(const WeightProfile& p) {
     return json{
@@ -32,20 +72,16 @@ static json ProfileToJson(const WeightProfile& p) {
 
 static WeightProfile ProfileFromJson(const json& j) {
     WeightProfile p;
-    p.name = j.value("name", std::string{});
-    p.roomTypeWeights   = j.value("roomTypeWeights",   std::map<std::string,float>{});
-    p.afflictionWeights = j.value("afflictionWeights", std::map<std::string,float>{});
-    p.rewardWeights     = j.value("rewardWeights",     std::map<std::string,float>{});
-    p.avoidMerchantBelowWater = j.value("avoidMerchantBelowWater", 120.0f);
-    p.avoidHonourAbovePct     = j.value("avoidHonourAbovePct", 75.0f);
+    p.name = GetString(j, "name", {});
+    p.roomTypeWeights   = GetWeights(j, "roomTypeWeights");
+    p.afflictionWeights = GetWeights(j, "afflictionWeights");
+    p.rewardWeights     = GetWeights(j, "rewardWeights");
+    p.avoidMerchantBelowWater = GetFloat(j, "avoidMerchantBelowWater", p.avoidMerchantBelowWater, 0.0f, 1000.0f);
+    p.avoidHonourAbovePct     = GetFloat(j, "avoidHonourAbovePct", p.avoidHonourAbovePct, 0.0f, 100.0f);
     return p;
 }
 
-void Settings::Save(const std::filesystem::path& directory) const {
-    std::filesystem::path p = directory / "config" / "settings.json";
-    std::error_code ec;
-    std::filesystem::create_directories(p.parent_path(), ec);
-
+std::string Settings::ToJson() const {
     json profilesJson = json::array();
     for (const auto& pr : profiles) profilesJson.push_back(ProfileToJson(pr));
 
@@ -54,7 +90,7 @@ void Settings::Save(const std::filesystem::path& directory) const {
         chestJson.push_back(json{{"id", c.id}, {"show", c.show},
                                  {"highlight", c.highlight}, {"color", ColorToJson(c.color)}});
 
-    json root = {
+    const json root = {
         {"drawBestPath", drawBestPath},
         {"frameThickness", frameThickness},
         {"bestPathColor", ColorToJson(bestPathColor)},
@@ -78,96 +114,82 @@ void Settings::Save(const std::filesystem::path& directory) const {
         {"showChestLabels", showChestLabels},
         {"chestTypes", chestJson},
     };
-
-    std::ofstream out(p);          // fs::path overload — Unicode-safe on MSVC
-    if (out.is_open()) out << root.dump(2);
+    return root.dump(2, ' ', false, json::error_handler_t::replace);
 }
 
-void Settings::Load(const std::filesystem::path& directory) {
-    LoadFromDisk(directory);
-    // Reconcile saved profiles with the current defaults + affliction catalog
-    // (new weights / new game-patch afflictions appear, stale names drop).
-    for (auto& p : profiles) MergeProfileDefaults(p);
+// The chest types of a saved list, in its order: unknown ids and repeats are dropped, types
+// missing from it (added in an update) follow with `rest`'s settings.
+template <typename ReadOne>
+static std::vector<ChestTypeSetting> ReadChestTypes(const json& list, const std::vector<ChestTypeSetting>& rest,
+                                                    ReadOne&& readOne) {
+    std::vector<ChestTypeSetting> out;
+    const auto have = [&out](const std::string& id) {
+        return std::any_of(out.begin(), out.end(), [&id](const ChestTypeSetting& c) { return c.id == id; });
+    };
+    for (const auto& entry : list) {
+        if (!entry.is_object()) continue;
+        const std::string id = GetString(entry, "id", {});
+        const ChestTypeInfo* info = FindChestTypeInfo(id);
+        if (info && !have(id)) out.push_back(readOne(entry, *info));
+    }
+    for (const auto& def : rest)
+        if (!have(def.id)) out.push_back(def);
+    return out;
 }
 
-void Settings::LoadFromDisk(const std::filesystem::path& directory) {
-    std::filesystem::path p = directory / "config" / "settings.json";
-    if (!std::filesystem::exists(p)) return;
-    std::ifstream in(p);
-    if (!in.is_open()) return;
-    json root;
-    try { in >> root; } catch (...) { return; }
+bool Settings::FromJson(const std::string& text) {
+    const json root = json::parse(text, nullptr, /*allow_exceptions*/false);
+    if (!root.is_object()) return false;
 
-    drawBestPath     = root.value("drawBestPath", drawBestPath);
-    frameThickness   = root.value("frameThickness", frameThickness);
-    bestPathColor    = JsonToColor(root.value("bestPathColor", json{}), bestPathColor);
-    dashboardVisible = root.value("dashboardVisible", dashboardVisible);
-    dashboardAutoShow= root.value("dashboardAutoShow", dashboardAutoShow);
-    if (auto it = root.find("dashboardPos"); it != root.end() && it->is_array() && it->size()==2)
-        dashboardPos = ImVec2((*it)[0].get<float>(), (*it)[1].get<float>());
-    toggleVk         = root.value("toggleVk", toggleVk);
-    timerOverlayEnabled = root.value("timerOverlayEnabled", timerOverlayEnabled);
-    if (auto it = root.find("timerOverlayPos"); it != root.end() && it->is_array() && it->size()==2)
-        timerOverlayPos = ImVec2((*it)[0].get<float>(), (*it)[1].get<float>());
-    timerShowFloorLine = root.value("timerShowFloorLine", timerShowFloorLine);
-    timerShowRoomLine  = root.value("timerShowRoomLine", timerShowRoomLine);
-    timerDebugLog      = root.value("timerDebugLog", timerDebugLog);
-    activeProfileName= root.value("activeProfileName", activeProfileName);
+    drawBestPath     = GetBool(root, "drawBestPath", drawBestPath);
+    frameThickness   = GetFloat(root, "frameThickness", frameThickness, 1.0f, 6.0f);
+    bestPathColor    = GetColor(root, "bestPathColor", bestPathColor);
+    dashboardVisible = GetBool(root, "dashboardVisible", dashboardVisible);
+    dashboardAutoShow= GetBool(root, "dashboardAutoShow", dashboardAutoShow);
+    dashboardPos     = GetPoint(root, "dashboardPos", dashboardPos);
+    if (const auto it = root.find("toggleVk"); it != root.end() && it->is_number_integer())
+        if (const long long vk = it->get<long long>(); vk >= 0 && vk <= 0xFF) toggleVk = static_cast<int>(vk);
+    timerOverlayEnabled = GetBool(root, "timerOverlayEnabled", timerOverlayEnabled);
+    timerOverlayPos    = GetPoint(root, "timerOverlayPos", timerOverlayPos);
+    timerShowFloorLine = GetBool(root, "timerShowFloorLine", timerShowFloorLine);
+    timerShowRoomLine  = GetBool(root, "timerShowRoomLine", timerShowRoomLine);
+    timerDebugLog      = GetBool(root, "timerDebugLog", timerDebugLog);
+    activeProfileName  = GetString(root, "activeProfileName", activeProfileName);
 
-    if (auto it = root.find("profiles"); it != root.end() && it->is_array() && !it->empty()) {
-        profiles.clear();
-        for (const auto& pj : *it) profiles.push_back(ProfileFromJson(pj));
+    if (const auto it = root.find("profiles"); it != root.end() && it->is_array()) {
+        std::vector<WeightProfile> loaded;
+        for (const auto& pj : *it)
+            if (pj.is_object() && !GetString(pj, "name", {}).empty()) loaded.push_back(ProfileFromJson(pj));
+        if (!loaded.empty()) profiles = std::move(loaded);
     }
 
-    showPortals  = root.value("showPortals", showPortals);
-    showLevers   = root.value("showLevers", showLevers);
-    showCrystals = root.value("showCrystals", showCrystals);
-    showChests   = root.value("showChests", showChests);
-    portalColor  = JsonToColor(root.value("portalColor", json{}), portalColor);
-    leverColor   = JsonToColor(root.value("leverColor", json{}), leverColor);
-    crystalColor = JsonToColor(root.value("crystalColor", json{}), crystalColor);
-    poiRadius    = root.value("poiRadius", poiRadius);
-    chestRadius     = root.value("chestRadius", chestRadius);
-    showChestLabels = root.value("showChestLabels", showChestLabels);
+    showPortals  = GetBool(root, "showPortals", showPortals);
+    showLevers   = GetBool(root, "showLevers", showLevers);
+    showCrystals = GetBool(root, "showCrystals", showCrystals);
+    showChests   = GetBool(root, "showChests", showChests);
+    portalColor  = GetColor(root, "portalColor", portalColor);
+    leverColor   = GetColor(root, "leverColor", leverColor);
+    crystalColor = GetColor(root, "crystalColor", crystalColor);
+    poiRadius    = GetFloat(root, "poiRadius", poiRadius, 4.0f, 20.0f);
+    chestRadius     = GetFloat(root, "chestRadius", chestRadius, 2.0f, 16.0f);
+    showChestLabels = GetBool(root, "showChestLabels", showChestLabels);
 
-    if (auto it = root.find("chestTypes"); it != root.end() && it->is_array() && !it->empty()) {
-        // Saved order wins; unknown ids are dropped, registry types missing from
-        // the file (added in an update) are appended with their defaults.
-        std::vector<ChestTypeSetting> loaded;
-        for (const auto& cj : *it) {
-            std::string id = cj.value("id", std::string{});
-            const ChestTypeInfo* info = FindChestTypeInfo(id);
-            if (!info) continue;
-            ChestTypeSetting c;
-            c.id        = id;
-            c.show      = cj.value("show", info->defaultShow);
-            c.highlight = cj.value("highlight", info->defaultHighlight);
-            c.color     = JsonToColor(cj.value("color", json{}), info->defaultColor);
-            loaded.push_back(std::move(c));
-        }
-        for (const auto& def : DefaultChestTypes()) {
-            bool have = false;
-            for (const auto& c : loaded) if (c.id == def.id) { have = true; break; }
-            if (!have) loaded.push_back(def);
-        }
-        if (!loaded.empty()) chestTypes = std::move(loaded);
-    } else if (auto lg = root.find("chestOrder"); lg != root.end() && lg->is_array()) {
-        // Legacy config (pre per-type settings): reuse its priority order and
-        // enabled flags as the highlight set; colors fall back to defaults.
-        std::vector<ChestTypeSetting> migrated;
-        for (const auto& cj : *lg) {
-            std::string id = cj.value("id", std::string{});
-            const ChestTypeInfo* info = FindChestTypeInfo(id);
-            if (!info) continue;
-            migrated.push_back({id, info->defaultShow, cj.value("enabled", false), info->defaultColor});
-        }
-        for (const auto& def : DefaultChestTypes()) {
-            bool have = false;
-            for (const auto& c : migrated) if (c.id == def.id) { have = true; break; }
-            if (!have) migrated.push_back({def.id, def.show, false, def.color});
-        }
-        if (!migrated.empty()) chestTypes = std::move(migrated);
+    if (const auto it = root.find("chestTypes"); it != root.end() && it->is_array() && !it->empty()) {
+        chestTypes = ReadChestTypes(*it, DefaultChestTypes(), [](const json& e, const ChestTypeInfo& info) {
+            return ChestTypeSetting{ info.id, GetBool(e, "show", info.defaultShow),
+                                     GetBool(e, "highlight", info.defaultHighlight),
+                                     GetColor(e, "color", info.defaultColor) };
+        });
+    } else if (const auto legacy = root.find("chestOrder"); legacy != root.end() && legacy->is_array()) {
+        // A file older than the per-type settings: its order stays, its enabled types become the
+        // highlighted ones, the rest is default.
+        std::vector<ChestTypeSetting> rest = DefaultChestTypes();
+        for (auto& c : rest) c.highlight = false;
+        chestTypes = ReadChestTypes(*legacy, rest, [](const json& e, const ChestTypeInfo& info) {
+            return ChestTypeSetting{ info.id, info.defaultShow, GetBool(e, "enabled", false), info.defaultColor };
+        });
     }
+    return true;
 }
 
 } // namespace sekhema

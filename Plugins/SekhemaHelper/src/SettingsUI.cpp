@@ -2,8 +2,8 @@
 #include "AfflictionCatalog.h"
 #include "WeightCalculator.h"
 #include "Text.h"
+#include "../../../POEFixer/plugin_sdk/PluginUi.h"
 #include <imgui.h>
-#include <Windows.h>
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -25,7 +25,6 @@ static void SameLineIfFits(float gap, float width) {
     if (ImGui::GetItemRectMax().x + gap + width <= right) ImGui::SameLine(0.0f, gap);
 }
 
-// The width of a checkbox with its label.
 static float CheckboxWidth(const char* label) {
     return ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x + ImGui::CalcTextSize(label).x;
 }
@@ -34,49 +33,6 @@ static float CheckboxWidth(const char* label) {
 // ImGuiColorEditFlags_NoInputs) on the same line.
 static float CheckboxWithColorWidth(const char* label) {
     return CheckboxWidth(label) + ImGui::GetStyle().ItemSpacing.x + ImGui::GetFrameHeight();
-}
-
-// Human-readable name for a virtual-key code (e.g. 0x75 -> "F6").
-static void VkName(int vk, char* buf, int bufsize) {
-    if (vk <= 0) { if (bufsize) buf[0] = '\0'; return; }
-    UINT sc = ::MapVirtualKeyW(static_cast<UINT>(vk), MAPVK_VK_TO_VSC);
-    switch (vk) {
-        case VK_LEFT: case VK_RIGHT: case VK_UP: case VK_DOWN:
-        case VK_PRIOR: case VK_NEXT: case VK_HOME: case VK_END:
-        case VK_INSERT: case VK_DELETE: sc |= 0x100; break;
-        default: break;
-    }
-    LONG lparam = static_cast<LONG>(sc << 16);
-    wchar_t wname[32] = {};
-    if (::GetKeyNameTextW(lparam, wname, 32) > 0 && wname[0] &&
-        ::WideCharToMultiByte(CP_UTF8, 0, wname, -1, buf, bufsize, nullptr, nullptr) > 0)
-        return;
-    std::snprintf(buf, bufsize, "VK 0x%02X", vk);
-}
-
-// Click-to-capture hotkey picker. Returns immediately; sets s.toggleVk on capture.
-static void HotkeyPicker(Settings& s) {
-    static bool capturing = false;
-    ImGui::TextUnformatted(I18n::Tr("display_toggle_hotkey"));
-    ImGui::SameLine();
-    if (capturing) {
-        ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "%s", I18n::Tr("display_hotkey_press"));
-        for (int vk = 0x08; vk <= 0xFE; ++vk) {
-            if (vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_MBUTTON ||
-                vk == VK_XBUTTON1 || vk == VK_XBUTTON2) continue;
-            if (::GetAsyncKeyState(vk) & 0x8000) {
-                if (vk != VK_ESCAPE) s.toggleVk = vk;
-                capturing = false;
-                break;
-            }
-        }
-    } else {
-        char name[128]; VkName(s.toggleVk, name, sizeof(name));
-        // The button keeps the id "###toggle_hotkey" whatever key or language it shows.
-        const std::string label = std::string(name[0] ? name : I18n::Tr("display_hotkey_unset")) + "###toggle_hotkey";
-        if (ImGui::Button(label.c_str())) capturing = true;
-        Tooltip(I18n::Tr("display_hotkey_tip"));
-    }
 }
 
 // Case folding for the search box: ASCII and Cyrillic (the names are shown in the
@@ -130,8 +86,6 @@ static std::vector<WeightRow> SortedRows(WeightMap& dict, NameOf nameOf, bool fi
     return rows;
 }
 
-// One weight group as a bordered, scrollable column: `id` is its ImGui id, `title` its
-// heading; width/height size the child region.
 static void DrawWeightColumn(const char* id, const char* title, WeightMap& dict, NameOf nameOf,
                              float width, float height) {
     ImGui::BeginChild(id, ImVec2(width, height), true);
@@ -141,7 +95,8 @@ static void DrawWeightColumn(const char* id, const char* title, WeightMap& dict,
     for (auto& row : SortedRows(dict, nameOf, false)) {
         ImGui::PushID(row.entry->first.c_str());
         ImGui::SetNextItemWidth(ImGui::GetFontSize() * 4.5f);
-        ImGui::DragFloat("##w", &row.entry->second, 25.0f, -1000000.0f, 1000000.0f, "%.0f");
+        ImGui::DragFloat("##w", &row.entry->second, 25.0f, -kMaxWeight, kMaxWeight, "%.0f",
+                         ImGuiSliderFlags_AlwaysClamp);
         ImGui::SameLine();
         ImGui::TextUnformatted(row.text.c_str());
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", row.text.c_str());
@@ -151,8 +106,6 @@ static void DrawWeightColumn(const char* id, const char* title, WeightMap& dict,
     ImGui::EndChild();
 }
 
-// Rich tooltip for one affliction: game icon + Major/Minor category + the
-// curse description from SanctumPersistentEffects.
 static void AfflictionTooltip(const AfflictionInfo& info, AfflictionIcons* icons) {
     ImGui::BeginTooltip();
     ImTextureID tex = icons ? icons->Get(info.iconFile) : ImTextureID{};
@@ -178,9 +131,7 @@ static void AfflictionTooltip(const AfflictionInfo& info, AfflictionIcons* icons
     ImGui::EndTooltip();
 }
 
-// The Afflictions column: weight drag + game curse icon + name per row, with
-// the rich tooltip on the icon/name. Falls back to text-only when an icon is
-// missing (resources/afflictions not deployed).
+// A row whose icon file is missing keeps an empty place for it.
 static void DrawAfflictionColumn(const char* id, const char* title, WeightMap& dict,
                                  AfflictionIcons* icons, float width, float height) {
     ImGui::BeginChild(id, ImVec2(width, height), true);
@@ -192,7 +143,8 @@ static void DrawAfflictionColumn(const char* id, const char* title, WeightMap& d
         const AfflictionInfo* info = FindAffliction(row.entry->first.c_str());
         ImGui::PushID(row.entry->first.c_str());
         ImGui::SetNextItemWidth(ImGui::GetFontSize() * 4.5f);
-        ImGui::DragFloat("##w", &row.entry->second, 25.0f, -1000000.0f, 1000000.0f, "%.0f");
+        ImGui::DragFloat("##w", &row.entry->second, 25.0f, -kMaxWeight, kMaxWeight, "%.0f",
+                         ImGuiSliderFlags_AlwaysClamp);
         ImGui::SameLine();
         ImTextureID tex = (icons && info) ? icons->Get(info->iconFile) : ImTextureID{};
         if (tex) ImGui::Image(tex, ImVec2(iconSz, iconSz));
@@ -232,7 +184,6 @@ static void DrawProfilesTab(Settings& s, AfflictionIcons* icons) {
     }
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14.0f);
     ImGui::InputTextWithHint("##search", I18n::Tr("profiles_search_hint"), s_search, sizeof(s_search));
-    // Three side-by-side columns: Afflictions | Room types | Rewards.
     float spacing = ImGui::GetStyle().ItemSpacing.x;
     float colW = (ImGui::GetContentRegionAvail().x - spacing * 2.0f) / 3.0f;
     const float colH = 320.0f;
@@ -244,21 +195,28 @@ static void DrawProfilesTab(Settings& s, AfflictionIcons* icons) {
     ImGui::Separator();
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 7.5f);
     ImGui::DragFloat(I18n::TrId("profiles_avoid_merchant"), &prof->avoidMerchantBelowWater,
-                     1.0f, 0.0f, 1000.0f, "%.0f");
+                     1.0f, 0.0f, 1000.0f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 7.5f);
     ImGui::DragFloat(I18n::TrId("profiles_avoid_honour"), &prof->avoidHonourAbovePct,
-                     1.0f, 0.0f, 100.0f, "%.0f%%");
+                     1.0f, 0.0f, 100.0f, "%.0f%%", ImGuiSliderFlags_AlwaysClamp);
 }
 
 static void DrawDisplayTab(Settings& s) {
     ImGui::Checkbox(I18n::TrId("display_draw_best_path"), &s.drawBestPath);
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 11.0f);
-    ImGui::SliderFloat(I18n::TrId("display_frame_thickness"), &s.frameThickness, 1.0f, 6.0f, "%.1f");
+    ImGui::SliderFloat(I18n::TrId("display_frame_thickness"), &s.frameThickness, 1.0f, 6.0f, "%.1f",
+                       ImGuiSliderFlags_AlwaysClamp);
     ImGui::ColorEdit4(I18n::TrId("display_best_path_color"), &s.bestPathColor.x, ImGuiColorEditFlags_NoInputs);
     ImGui::Separator();
     ImGui::Checkbox(I18n::TrId("display_show_dashboard"), &s.dashboardVisible);
     ImGui::Checkbox(I18n::TrId("display_auto_show"), &s.dashboardAutoShow);
-    HotkeyPicker(s);
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(I18n::Tr("display_toggle_hotkey"));
+    SameLineIfFits(ImGui::GetStyle().ItemSpacing.x,
+                   (std::max)(ImGui::GetFontSize() * 7.0f, PluginUi::ButtonWidth(PluginUi::KeyName(s.toggleVk))) +
+                       ImGui::GetStyle().ItemSpacing.x +
+                       PluginUi::ButtonWidth(I18n::KitText("plugin_kit_clear", "Clear")));
+    PluginUi::HotkeyCapture("##toggle_hotkey", &s.toggleVk, I18n::Tr("display_hotkey_tip"));
     ImGui::SeparatorText(I18n::Tr("display_timers"));
     ImGui::Checkbox(I18n::TrId("display_timer_overlay"), &s.timerOverlayEnabled);
     Tooltip(I18n::Tr("display_timer_overlay_tip"));
@@ -269,7 +227,6 @@ static void DrawDisplayTab(Settings& s) {
 
 static void DrawOverlaysTab(Settings& s) {
     const float gap = ImGui::GetFontSize();
-    // POI row: portals / levers / crystals inline with their colors.
     ImGui::Checkbox(I18n::TrId("overlays_portals"), &s.showPortals); ImGui::SameLine();
     ImGui::ColorEdit4("##pc", &s.portalColor.x, ImGuiColorEditFlags_NoInputs);
     SameLineIfFits(gap, CheckboxWithColorWidth(I18n::Tr("overlays_levers")));
@@ -280,7 +237,8 @@ static void DrawOverlaysTab(Settings& s) {
     ImGui::ColorEdit4("##cc", &s.crystalColor.x, ImGuiColorEditFlags_NoInputs);
 
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 9.0f);
-    ImGui::SliderFloat(I18n::TrId("overlays_poi_size"), &s.poiRadius, 4.0f, 20.0f, "%.0f");
+    ImGui::SliderFloat(I18n::TrId("overlays_poi_size"), &s.poiRadius, 4.0f, 20.0f, "%.0f",
+                       ImGuiSliderFlags_AlwaysClamp);
     SameLineIfFits(gap, ImGui::CalcTextSize(I18n::Tr("overlays_room_bounds")).x);
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyle().Colors[ImGuiCol_TextDisabled]);
     ImGui::PushTextWrapPos(0.0f);
@@ -290,7 +248,6 @@ static void DrawOverlaysTab(Settings& s) {
 
     ImGui::Separator();
 
-    // Chests: master toggles + per-type table below.
     ImGui::Checkbox(I18n::TrId("overlays_chests"), &s.showChests);
     SameLineIfFits(gap, CheckboxWidth(I18n::Tr("overlays_labels")));
     ImGui::Checkbox(I18n::TrId("overlays_labels"), &s.showChestLabels);
@@ -298,7 +255,8 @@ static void DrawOverlaysTab(Settings& s) {
     SameLineIfFits(gap, ImGui::GetFontSize() * 9.0f + ImGui::GetStyle().ItemInnerSpacing.x +
                             ImGui::CalcTextSize(I18n::Tr("overlays_circle_size")).x);
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 9.0f);
-    ImGui::SliderFloat(I18n::TrId("overlays_circle_size"), &s.chestRadius, 2.0f, 16.0f, "%.0f");
+    ImGui::SliderFloat(I18n::TrId("overlays_circle_size"), &s.chestRadius, 2.0f, 16.0f, "%.0f",
+                       ImGuiSliderFlags_AlwaysClamp);
 
     ImGui::TextDisabled("%s", I18n::Tr("overlays_ring_hint"));
 
@@ -338,12 +296,12 @@ static void DrawOverlaysTab(Settings& s) {
 }
 
 void DrawSettingsPanel(Settings& s, RunDatabase* db, HistoryUIState* hist,
-                       AfflictionIcons* icons) {
+                       AfflictionIcons* icons, int64_t liveRunId) {
     if (ImGui::BeginTabBar("sekhema_settings")) {
         if (ImGui::BeginTabItem(I18n::TrId("tab_display")))  { DrawDisplayTab(s);  ImGui::EndTabItem(); }
         if (ImGui::BeginTabItem(I18n::TrId("tab_profiles"))) { DrawProfilesTab(s, icons); ImGui::EndTabItem(); }
         if (ImGui::BeginTabItem(I18n::TrId("tab_overlays"))) { DrawOverlaysTab(s); ImGui::EndTabItem(); }
-        if (db && hist && ImGui::BeginTabItem(I18n::TrId("tab_history"))) { DrawHistoryTab(*db, *hist); ImGui::EndTabItem(); }
+        if (db && hist && ImGui::BeginTabItem(I18n::TrId("tab_history"))) { DrawHistoryTab(*db, *hist, liveRunId); ImGui::EndTabItem(); }
         ImGui::EndTabBar();
     }
 }
