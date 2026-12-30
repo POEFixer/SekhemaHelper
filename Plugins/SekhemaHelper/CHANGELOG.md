@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.9
+
+- Built with the plugin SDK headers of POEFixer 438. Nothing changes in what the plugin does.
+
 ## 1.0.8
 
 - A floor ends at the boss kill, not when you walk away from the boss.
