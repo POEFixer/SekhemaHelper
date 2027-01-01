@@ -60,8 +60,7 @@ SekhemaFloor SekhemaReader::Read(uintptr_t panelAddr, const PluginSDK::Context* 
     int classified = 0;
     for (const auto& layer : floor.layers)
         for (const auto& room : layer)
-            if (!room.roomType.empty() || !room.affliction.empty() || !room.reward.empty())
-                ++classified;
+            if (room.Revealed()) ++classified;
 
     // A graph alone is enough for a trial floor only inside a Sanctum zone (FindTrialPanel): any
     // UI element's pointer can resolve a plausible layer vector by chance, a classified room not.

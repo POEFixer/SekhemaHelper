@@ -25,11 +25,14 @@ std::optional<DefenceWeight> WeightFromDefences(const std::string& name, const P
 bool IsCancelledByQueenOfTheForest(const std::string& name);
 
 // The profile's number; for the curses of WeightFromDefences their computed weight is added to it.
+AfflictionCost CostOfAffliction(const std::string& name, const WeightProfile& p, const PlayerDefenses& d);
 double AfflictionWeight(const std::string& name, const WeightProfile& p, const PlayerDefenses& d);
+// What little Sacred Water or high Honour adds to the weight of the reward it speaks against.
+double RewardPenalty(const std::string& reward, const WeightProfile& p, const SekhemaResources& r);
 double RewardWeight(const std::string& reward, const WeightProfile& p, const SekhemaResources& r);
 
-double ScoreRoom(const SekhemaRoom& room, const WeightProfile& p,
-                 const PlayerDefenses& d, const SekhemaResources& r);
+// Fills the room's weights and their sum, the score.
+void ScoreRoom(SekhemaRoom& room, const WeightProfile& p, const PlayerDefenses& d, const SekhemaResources& r);
 
 // The severity the affliction's weight stands for; None without an affliction.
 Risk AfflictionRisk(const std::string& name, const WeightProfile& p, const PlayerDefenses& d);

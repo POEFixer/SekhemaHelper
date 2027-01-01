@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.1
+
+- The dashboard names the affliction of each next room and shows what it weighs: the number that counts, with the computed part and your own number together, and a dot in the colour of the mark on the trial map. "?" means that the plugin could not read a defence the weight depends on. A room without an affliction has no such line, and a room that is not revealed says so.
+- Rest the mouse on a next room in the dashboard to see how its value is made: its type, its reward, its affliction, the rooms behind it on the best way, and the sum that the doors are compared by. The advice itself did not change.
+- The rooms in the dashboard are easier to tell apart, and a long name no longer runs into the number beside it.
+- Profiles: when a defence could not be read, the tooltip of the affliction shows "?" at the sum with your number too, not only at the computed part.
+
 ## 1.1.0
 
 - Your armour, evasion, energy shield, life and the body armour Queen of the Forest are read for every character now. For some characters, or with one of the two weapon sets, the plugin missed some of them and counted them as 0. Sharpened Arrowhead, Iron Manacles, Shattered Shield and Corrosive Concoction then looked harmless or got a wrong weight, and the route could lead through an affliction that takes your main defence.

@@ -118,14 +118,6 @@ static void DrawWeightColumn(const char* id, const char* title, WeightMap& dict,
 // The computed weight and its explanation, told from what the user can set.
 static constexpr ImVec4 kComputed(0.45f, 0.75f, 1.0f, 1.0f);
 
-static std::string WeightText(double weight) { return Num("%ld", std::lround(weight)); }
-
-// A computed weight with a question mark when a defence behind it is not known.
-static std::string ComputedText(const DefenceWeight& computed) {
-    if (computed.known) return WeightText(computed.weight);
-    return computed.weight < 0.0 ? WeightText(computed.weight) + " ?" : std::string("?");
-}
-
 // What stands beside the name of a curse whose weight is not the number of its row; "" otherwise.
 static std::string WeightNote(const std::string& name, const PlayerDefenses* defenses) {
     if (IsCancelledByQueenOfTheForest(name)) {
@@ -136,7 +128,7 @@ static std::string WeightNote(const std::string& name, const PlayerDefenses* def
     const auto computed = WeightFromDefences(name, defenses ? *defenses : PlayerDefenses{});
     if (!computed) return {};
     if (!defenses) return I18n::Tr("profiles_auto_no_trial");
-    return I18n::TrF("profiles_auto", { { "weight", ComputedText(*computed) } });
+    return I18n::TrF("profiles_auto", { { "weight", WeightText(computed->weight, computed->known) } });
 }
 
 // The widest text of a list: its names, and the notes that can stand under them.
@@ -173,8 +165,8 @@ static void WeightRule(const std::string& name, float number, const PlayerDefens
         ImGui::TextUnformatted(I18n::Tr("tooltip_weight_no_trial"));
         return;
     }
-    Show(I18n::TrF("tooltip_weight_sum", { { "computed", ComputedText(*computed) },
-        { "number", WeightText(number) }, { "total", WeightText(number + computed->weight) } }));
+    Show(I18n::TrF("tooltip_weight_sum", { { "computed", WeightText(computed->weight, computed->known) },
+        { "number", WeightText(number) }, { "total", WeightText(number + computed->weight, computed->known) } }));
     // Only the values of this curse: a "?" at another one would say nothing about its weight.
     const auto value = [](int v, bool known) { return known ? Num("%d", v) : std::string("?"); };
     const std::string armour = value(defenses->armour, defenses->armourKnown);

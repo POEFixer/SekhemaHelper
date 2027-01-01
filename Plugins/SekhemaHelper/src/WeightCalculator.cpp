@@ -39,31 +39,46 @@ std::optional<DefenceWeight> WeightFromDefences(const std::string& name, const P
 
 bool IsCancelledByQueenOfTheForest(const std::string& name) { return name == "Worn Sandals"; }
 
+AfflictionCost CostOfAffliction(const std::string& name, const WeightProfile& p, const PlayerDefenses& d) {
+    AfflictionCost cost;
+    if (name.empty()) return cost;
+    const bool cancellable = IsCancelledByQueenOfTheForest(name);
+    cost.cancelled = cancellable && d.hasQueenOfTheForest;
+    if (cost.cancelled) return cost;
+    cost.weight = TableWeight(p.afflictionWeights, name);
+    if (cancellable) cost.known = d.queenKnown || cost.weight == 0.0;
+    if (const auto fromDefences = WeightFromDefences(name, d)) {
+        cost.isComputed = true;
+        cost.computed = fromDefences->weight;
+        cost.known = fromDefences->known;
+        cost.weight += cost.computed;
+    }
+    return cost;
+}
+
 double AfflictionWeight(const std::string& name, const WeightProfile& p, const PlayerDefenses& d) {
-    if (name.empty()) return 0.0;
-    if (d.hasQueenOfTheForest && IsCancelledByQueenOfTheForest(name)) return 0.0;
-    const double number = TableWeight(p.afflictionWeights, name);
-    const auto fromDefences = WeightFromDefences(name, d);
-    return fromDefences ? number + fromDefences->weight : number;
+    return CostOfAffliction(name, p, d).weight;
+}
+
+double RewardPenalty(const std::string& reward, const WeightProfile& p, const SekhemaResources& r) {
+    const double PENALTY = -300.0;   // not a ban
+    if (!r.valid) return 0.0;
+    if (reward == "Merchant" && r.sacredWater < (int)p.avoidMerchantBelowWater) return PENALTY;
+    // The plain Honour shrine only: "Honour Galai" gives a Boon and a cleansing besides.
+    if (reward == "Honour"   && r.honourPct  > p.avoidHonourAbovePct)           return PENALTY;
+    return 0.0;
 }
 
 double RewardWeight(const std::string& reward, const WeightProfile& p, const SekhemaResources& r) {
-    double base = TableWeight(p.rewardWeights, reward);
-    if (!r.valid) return base;
-    const double SUPPRESS = 300.0;   // a penalty, not a ban
-    if (reward == "Merchant" && r.sacredWater < (int)p.avoidMerchantBelowWater) base -= SUPPRESS;
-    // The plain Honour shrine only: "Honour Galai" gives a Boon and a cleansing besides.
-    if (reward == "Honour"   && r.honourPct  > p.avoidHonourAbovePct)           base -= SUPPRESS;
-    return base;
+    return TableWeight(p.rewardWeights, reward) + RewardPenalty(reward, p, r);
 }
 
-double ScoreRoom(const SekhemaRoom& room, const WeightProfile& p,
-                 const PlayerDefenses& d, const SekhemaResources& r) {
-    double s = kRoomScoreBase;
-    s += RoomTypeWeight(room.roomType, p);
-    s += AfflictionWeight(room.affliction, p, d);
-    s += RewardWeight(room.reward, p, r);
-    return s;
+void ScoreRoom(SekhemaRoom& room, const WeightProfile& p, const PlayerDefenses& d, const SekhemaResources& r) {
+    room.typeWeight = RoomTypeWeight(room.roomType, p);
+    room.afflictionCost = CostOfAffliction(room.affliction, p, d);
+    room.rewardPenalty = RewardPenalty(room.reward, p, r);
+    room.rewardWeight = RewardWeight(room.reward, p, r);
+    room.score = kRoomScoreBase + room.typeWeight + room.afflictionCost.weight + room.rewardWeight;
 }
 
 Risk AfflictionRisk(const std::string& name, const WeightProfile& p, const PlayerDefenses& d) {

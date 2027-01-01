@@ -11,14 +11,9 @@ void ComputeBestPath(SekhemaFloor& floor) {
     if (L == 0) return;
     if (floor.playerLayer >= L) return;
 
-    // dp: the best sum of weights from this room to the deepest layer; nextChoice: the room of
-    // the next layer on that way, -1 for none.
+    // The best sum of weights from this room to the deepest layer.
     std::vector<std::vector<double>> dp(L);
-    std::vector<std::vector<int>>    nextChoice(L);
-    for (int l = 0; l < L; ++l) {
-        dp[l].assign(floor.layers[l].size(), 0.0);
-        nextChoice[l].assign(floor.layers[l].size(), -1);
-    }
+    for (int l = 0; l < L; ++l) dp[l].assign(floor.layers[l].size(), 0.0);
 
     for (int l = L - 1; l >= 0; --l) {
         for (int r = 0; r < (int)floor.layers[l].size(); ++r) {
@@ -36,7 +31,7 @@ void ComputeBestPath(SekhemaFloor& floor) {
             }
             dp[l][r] = (room.score - kRoomScoreBase) + (bestIdx >= 0 ? best : 0.0);
             floor.layers[l][r].pathScore = dp[l][r];
-            nextChoice[l][r] = bestIdx;
+            floor.layers[l][r].nextOnPath = bestIdx;
         }
     }
 
@@ -53,7 +48,7 @@ void ComputeBestPath(SekhemaFloor& floor) {
     if (l < 0 || l >= L || r < 0 || r >= (int)floor.layers[l].size()) return;
     while (l >= 0 && l < L && r >= 0 && r < (int)floor.layers[l].size()) {
         floor.layers[l][r].onBestPath = true;
-        int nxt = nextChoice[l][r];
+        int nxt = floor.layers[l][r].nextOnPath;
         if (nxt < 0) break;
         ++l; r = nxt;
     }

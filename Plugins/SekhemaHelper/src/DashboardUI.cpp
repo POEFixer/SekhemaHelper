@@ -3,7 +3,9 @@
 #include "Text.h"
 #include "../../../POEFixer/plugin_sdk/PluginInfoWindow.h"
 #include <imgui.h>
+#include <imgui_internal.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -34,50 +36,164 @@ static void DrawResources(const Theme& th, const SekhemaResources& res) {
     ImGui::Separator();
 }
 
-static void DrawChoiceRow(const Theme& th, const SekhemaRoom& room, bool best, float displayScore) {
+static void TextCol(ImU32 colour, const std::string& text) {
+    ImGui::PushStyleColor(ImGuiCol_Text, colour);
+    ImGui::TextUnformatted(text.c_str());
+    ImGui::PopStyleColor();
+}
+
+// The distance between the lines of a row and of its tooltip: less than between two rows.
+static ImVec2 LineSpacing() { return ImVec2(ImGui::GetStyle().ItemSpacing.x, 4.0f); }
+
+// A text with its number at `right`; `risk`: with the mark of the trial map before it. The line
+// asks for the width of both and `margin` beside them, so they never meet.
+static void DrawValueLine(const Theme& th, const std::string& text, ImU32 textCol, const std::string& value,
+                          ImU32 valueCol, float right, float margin, const Risk* risk = nullptr) {
+    const ImVec2 at = ImGui::GetCursorScreenPos();
+    const float lineH = ImGui::GetTextLineHeight();
+    if (risk) {
+        const float r = std::floor(lineH * 0.28f) + 0.5f;
+        const ImVec2 c(at.x + r, at.y + std::floor(lineH * 0.5f) + 1.0f);
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddCircleFilled(c, r, RiskColor(th, *risk));
+        dl->AddCircle(c, r, IM_COL32(0, 0, 0, 170), 0, 1.5f, ImDrawFlags_StrokeCenter);
+        ImGui::Dummy(ImVec2(r * 2.0f, lineH));
+        ImGui::SameLine(0.0f, lineH * 0.35f);
+    }
+    TextCol(textCol, text);
+    const float valueW = ImGui::CalcTextSize(value.c_str()).x;
+    ImGui::SameLine(0.0f, lineH);
+    ImGui::Dummy(ImVec2(valueW + margin, lineH));
+    ImGui::PushStyleColor(ImGuiCol_Text, valueCol);
+    ImGui::RenderText(ImVec2(right - valueW, at.y), value.c_str());
+    ImGui::PopStyleColor();
+}
+
+static std::string RoomTitle(const SekhemaRoom& room) {
+    return room.roomType.empty() ? std::string(I18n::Tr("dashboard_room")) : RoomTypeName(room.roomType);
+}
+
+// What the way through this door is worth: its room, the rooms behind it, and their sum.
+static void DrawChoiceTooltip(const Theme& th, const SekhemaFloor& floor, const SekhemaRoom& room) {
+    // Readable, and told from the lines it explains.
+    const ImU32 note = MixU32(ImGui::ColorConvertU32ToFloat4(th.textDim), ImGui::ColorConvertU32ToFloat4(th.text), 0.5f);
+    ImGui::BeginTooltip();
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, LineSpacing());
+    const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetFontSize() * 24.0f);
+    // The sum of the rounded numbers, so that the lines add up to it.
+    long total = 0;
+    bool known = true;
+    const auto line = [&](const std::string& text, double weight, ImU32 valueCol, const AfflictionCost* cost, const Risk* risk) {
+        DrawValueLine(th, text, th.text, WeightText(weight, !cost || cost->known), valueCol, right, 0.0f, risk);
+        total += std::lround(weight);
+        if (cost && !cost->known) known = false;
+    };
+
+    if (!room.Revealed()) line(I18n::Tr("dashboard_not_revealed"), 0.0, th.text, nullptr, nullptr);
+    if (!room.roomType.empty()) line(RoomTypeName(room.roomType), room.typeWeight, th.text, nullptr, nullptr);
+    if (!room.reward.empty()) {
+        line(RewardName(room.reward), room.rewardWeight, th.text, nullptr, nullptr);
+        if (room.rewardPenalty != 0.0) {
+            const std::string number = WeightText(room.rewardWeight - room.rewardPenalty);
+            const std::string penalty = WeightText(room.rewardPenalty), sum = WeightText(room.rewardWeight);
+            TextCol(note, room.reward == "Merchant"
+                ? I18n::TrF("dashboard_tip_water", { { "number", number }, { "penalty", penalty }, { "total", sum } })
+                : I18n::TrF("dashboard_tip_honour", { { "number", number }, { "penalty", penalty }, { "total", sum } }));
+        }
+    }
+    if (!room.affliction.empty()) {
+        const AfflictionCost& cost = room.afflictionCost;
+        line(AfflictionName(room.affliction), cost.weight, RiskColor(th, room.risk), &cost, &room.risk);
+        if (cost.isComputed)
+            TextCol(note, I18n::TrF("tooltip_weight_sum", { { "computed", WeightText(cost.computed, cost.known) },
+                { "number", WeightText(cost.weight - cost.computed) }, { "total", WeightText(cost.weight, cost.known) } }));
+        else if (cost.cancelled)
+            TextCol(note, I18n::Tr("profiles_auto_queen"));
+    }
+
+    // The rooms behind it on the way the number stands for; rooms not revealed in a row are one line.
+    int hidden = 0;
+    const auto endHidden = [&] {
+        if (hidden > 0) line(I18n::TrF("dashboard_tip_hidden", { { "count", Num("%d", hidden) } }), 0.0, th.text, nullptr, nullptr);
+        hidden = 0;
+    };
+    int next = room.nextOnPath;
+    if (next >= 0) {
+        ImGui::Separator();
+        TextCol(note, I18n::Tr("dashboard_tip_behind"));
+    }
+    for (size_t l = static_cast<size_t>(floor.playerLayer + 2); next >= 0 && l < floor.layers.size(); ++l) {
+        const SekhemaRoom& behind = floor.layers[l][static_cast<size_t>(next)];
+        next = behind.nextOnPath;
+        if (!behind.Revealed()) { ++hidden; continue; }
+        endHidden();
+        std::string text = RoomTitle(behind);
+        if (!behind.reward.empty()) text += ", " + RewardName(behind.reward);
+        const bool cursed = !behind.affliction.empty();
+        if (cursed) text += ", " + AfflictionName(behind.affliction);
+        line(text, behind.score - kRoomScoreBase, th.text, &behind.afflictionCost, cursed ? &behind.risk : nullptr);
+    }
+    endHidden();
+
+    ImGui::Separator();
+    DrawValueLine(th, I18n::Tr("dashboard_tip_total"), th.text, WeightText(static_cast<double>(total), known), th.text, right, 0.0f);
+    TextCol(note, I18n::Tr("dashboard_tip_scale"));
+    if (!known) TextCol(note, I18n::Tr("dashboard_tip_unknown"));
+    ImGui::PopTextWrapPos();
+    ImGui::PopStyleVar();
+    ImGui::EndTooltip();
+}
+
+static void DrawChoiceRow(const Theme& th, const SekhemaFloor& floor, const SekhemaRoom& room, float displayScore) {
     ImGui::PushID(&room);
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    const float pad = best ? 6.0f : 2.0f;
+    const bool best = room.onBestPath;
+    const float pad = best ? 6.0f : 2.0f;   // above and below
+    const float margin = 10.0f;             // beside the numbers
     ImVec2 p0 = ImGui::GetCursorScreenPos();
     float w = ImGui::GetContentRegionAvail().x;
-
-    std::string detail;
-    if (!room.reward.empty()) detail = RewardName(room.reward);
+    const float right = p0.x + w - margin;
 
     // The content goes to channel 1, so the highlight can be drawn behind it (channel 0) once
     // its height is known.
     dl->ChannelsSplit(2);
     dl->ChannelsSetCurrent(1);
-    ImGui::SetCursorScreenPos(ImVec2(p0.x + pad + 2.0f, p0.y + pad));
+    ImGui::SetCursorScreenPos(ImVec2(p0.x + 8.0f, p0.y + pad));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, LineSpacing());
     ImGui::BeginGroup();
     {
-        ImVec2 titlePos = ImGui::GetCursorScreenPos();
-        const std::string title = std::string(best ? ">> " : "") +
-            (room.roomType.empty() ? std::string(I18n::Tr("dashboard_room")) : RoomTypeName(room.roomType));
-        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(best ? th.accent : th.text), "%s", title.c_str());
-        // Drawn by hand: a right-aligned item would widen the group.
-        char sc[16]; std::snprintf(sc, sizeof(sc), "%.1f", displayScore);
-        float scW = ImGui::CalcTextSize(sc).x;
-        dl->AddText(ImVec2(p0.x + w - pad - 4.0f - scW, titlePos.y),
-                    best ? th.accent : th.textDim, sc);
         const ImU32 detailCol = best ? th.text : th.textDim;
-        if (!detail.empty())
-            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(detailCol), "%s", detail.c_str());
+        // Lighter on the highlight, where the plain colours are hard to read.
+        const ImVec4 riskCol = ImGui::ColorConvertU32ToFloat4(RiskColor(th, room.risk));
+        const ImU32 weightCol = MixU32(riskCol, ImVec4(1.0f, 1.0f, 1.0f, 1.0f), best ? 0.45f : 0.0f);
+        DrawValueLine(th, (best ? ">> " : "") + RoomTitle(room), best ? th.accent : th.text,
+                      Num("%.1f", displayScore), best ? th.accent : th.textDim, right, margin);
+        if (!room.Revealed()) TextCol(detailCol, I18n::Tr("dashboard_not_revealed"));
+        if (!room.reward.empty()) TextCol(detailCol, RewardName(room.reward));
+        if (!room.affliction.empty())
+            DrawValueLine(th, AfflictionName(room.affliction), th.text,
+                          WeightText(room.afflictionCost.weight, room.afflictionCost.known), weightCol,
+                          right, margin, &room.risk);
     }
     ImGui::EndGroup();
+    ImGui::PopStyleVar();
     float contentBottom = ImGui::GetItemRectMax().y;
 
     dl->ChannelsSetCurrent(0);
+    const ImVec2 r1(p0.x + w, contentBottom + pad);
     if (best) {
-        ImVec2 r1(p0.x + w, contentBottom + pad);
         dl->AddRectFilled(p0, r1, th.accentDim, 6.0f);
         dl->AddRect(p0, r1, th.accent, 6.0f, 2.0f, ImDrawFlags_StrokeCenter);
     }
     dl->ChannelsMerge();
+    // An item of its own, so that the tooltip waits until the mouse rests on this row and then stays
+    // while it is on it. Slow steps at a high frame rate count as rest, hence the delay per row.
+    ImGui::ItemAdd(ImRect(p0, r1), 0);
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_Stationary | ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_NoSharedDelay))
+        DrawChoiceTooltip(th, floor, room);
 
-    // Advance: best card keeps its bottom pad + a gap; plain rows sit closer.
-    float adv = best ? (contentBottom + pad + 5.0f) : (contentBottom + 2.0f);
-    ImGui::SetCursorScreenPos(ImVec2(p0.x, adv));
+    ImGui::SetCursorScreenPos(ImVec2(p0.x, contentBottom + pad + 6.0f));
     ImGui::PopID();
 }
 
@@ -144,7 +260,7 @@ void DrawDashboard(const PluginSDK::OverlayService& overlay, const SekhemaFloor&
                           return a->pathScore > b->pathScore; });
             for (auto* c : choices) {
                 float ds = (span > 1e-9) ? static_cast<float>(10.0 * (c->pathScore - lo) / span) : 10.0f;
-                DrawChoiceRow(th, *c, c->onBestPath, ds);
+                DrawChoiceRow(th, floor, *c, ds);
             }
 
             ImGui::Separator();

@@ -12,16 +12,33 @@ inline constexpr double kRoomScoreBase = 1000000.0;
 // Unknown: a defence its weight is computed from is not known, and nothing else makes it harmful.
 enum class Risk { None, Minor, Moderate, Severe, Unknown };
 
+// What a room's affliction adds to its value, and what that number is made of.
+struct AfflictionCost {
+    double weight     = 0.0;    // what counts
+    double computed   = 0.0;    // the part that comes from the player's defences
+    bool   isComputed = false;  // there is such a part
+    bool   cancelled  = false;  // weighs 0 because the player wears Queen of the Forest
+    bool   known      = true;   // false: something it depends on could not be read, so it can be wrong
+};
+
 struct SekhemaRoom {
     std::string roomType;     // "Hourglass","Chalice","Escape","Ritual","Gauntlet","Boss",""
     std::string affliction;   // display name; "" if none
     std::string reward;       // "Boon","Large Fountain","Merchant",...; "" if none
     std::vector<int> connections; // indices into the NEXT layer
-    double score     = 0.0;   // kRoomScoreBase plus the weights (ScoreRoom)
+    double typeWeight = 0.0, rewardWeight = 0.0;
+    double rewardPenalty = 0.0;     // the part of rewardWeight that Sacred Water or Honour adds
+    AfflictionCost afflictionCost;
+    double score     = 0.0;   // kRoomScoreBase plus the three weights (ScoreRoom)
     double pathScore = 0.0;   // the weights along the best way onward, this room's included, without the bases
+    int    nextOnPath = -1;   // the next layer's room on that way, -1 at its end
     Risk   risk      = Risk::None;
     bool   onBestPath= false;
     bool   isChosen  = false;   // the committed choice of its layer
+
+    // The game sends a room's contents as a whole when it reveals the room: with any of them known,
+    // an empty affliction means that the game names none (none to be seen under Purple Smoke either).
+    bool Revealed() const { return !roomType.empty() || !affliction.empty() || !reward.empty(); }
 };
 
 struct SekhemaFloor {

@@ -13,6 +13,7 @@
 #include "I18nKeys.h"
 #include <imgui.h>
 #include <sal.h>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -30,6 +31,13 @@ inline std::string Num(_In_z_ _Printf_format_string_ const char* format, ...) {
     std::vsnprintf(buf, sizeof(buf), format, args);
     va_end(args);
     return buf;
+}
+
+// A weight as the plugin shows it; "?" when something it depends on could not be read.
+inline std::string WeightText(double weight, bool known = true) {
+    const long rounded = std::lround(weight);
+    if (known) return Num("%ld", rounded);
+    return rounded != 0 ? Num("%ld ?", rounded) : std::string("?");
 }
 
 // One line of a text TrF built (TextUnformatted: a translation is no format).

@@ -15,9 +15,17 @@ A modern, card-based dashboard plus on-map overlays:
   path value.
 - **Why this way?** — in the dashboard each next room has a number from 0 to 10:
   the value of the whole way to the boss through that door compared with the other
-  doors, not the value of the room itself. The highlighted door has 10. The weights
-  stand on **Profiles**; afflictions weigh most. Rooms not revealed yet count as
-  0: the game server sends what is in a room only when it is revealed.
+  doors, not the value of the room itself. The highlighted door has 10. Since
+  version 1.1.1 the room also names its affliction with a coloured dot (the colour of
+  the mark on the trial map) and its weight, the number that counts: -2703 is severe,
+  -200 is mild. "?" means that the plugin could not read a defence the weight depends
+  on. **Rest the mouse on a room** to see how its value is made: its type, its reward, its
+  affliction, each revealed room behind it on the best way, and the sum. The doors
+  are compared by this sum, so a door can lose because of an affliction in a room
+  behind it. The weights stand on **Profiles**; afflictions weigh most. Rooms not
+  revealed yet say "Not revealed yet" and count as 0: the game server sends what is
+  in a room only when it is revealed. A revealed room without an affliction line has
+  none that the game names; while Purple Smoke hides the afflictions that is no proof.
 - **Build-aware afflictions** — stat-removal curses are weighted by your live
   Armour / Evasion / Energy Shield / Life, so "no Armour" reads severe for an
   armour build and mild for an evasion build. Risk is colour-coded; a grey mark
