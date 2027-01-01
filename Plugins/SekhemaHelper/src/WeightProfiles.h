@@ -43,7 +43,7 @@ inline WeightProfile MakeDefaultProfile() {
         {"Exhausted Wells", -200.0f}, {"Dishonoured Tattoo", -200.0f},
         {"Weakened Flesh", -100.0f}, {"Haemorrhage", -100.0f}, {"Gate Toll", -100.0f},
         {"Leaking Waterskin", -100.0f}, {"Low Rivers", -100.0f},
-        // Never read: DynamicAffliction (WeightCalculator.cpp) always computes these four. Worn
+        // Added to what WeightFromDefences (WeightCalculator.cpp) computes for these four. Worn
         // Sandals above counts unless the player wears Queen of the Forest.
         {"Corrosive Concoction", 0.0f}, {"Iron Manacles", 0.0f}, {"Shattered Shield", 0.0f},
         {"Sharpened Arrowhead", 0.0f},

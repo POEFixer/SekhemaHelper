@@ -1,6 +1,7 @@
 #pragma once
 #include "Model.h"
 #include "WeightProfiles.h"
+#include <optional>
 #include <string>
 
 namespace sekhema {
@@ -10,17 +11,27 @@ double EvasionRelevance(const PlayerDefenses& d);
 double EnergyShieldRelevance(const PlayerDefenses& d);
 
 double RoomTypeWeight(const std::string& roomType, const WeightProfile& p);
+
+// What a curse that takes a defence away costs this character; nullopt for every other curse.
+struct DefenceWeight {
+    double weight = 0.0;                  // never above 0
+    bool   fromArmourEvasion = false;     // computed from armour and evasion
+    bool   fromEnergyShieldLife = false;  // computed from energy shield and life
+    bool   known = false;                 // false: one of these is not known, so the weight can be wrong
+};
+std::optional<DefenceWeight> WeightFromDefences(const std::string& name, const PlayerDefenses& d);
+
+// Worn Sandals: weighs 0, whatever the profile says, while the player wears that body armour.
+bool IsCancelledByQueenOfTheForest(const std::string& name);
+
+// The profile's number; for the curses of WeightFromDefences their computed weight is added to it.
 double AfflictionWeight(const std::string& name, const WeightProfile& p, const PlayerDefenses& d);
 double RewardWeight(const std::string& reward, const WeightProfile& p, const SekhemaResources& r);
-
-// Whether the weight is, or can be, computed from the player's defences instead of read from
-// the profile's table; the Profiles tab says so.
-bool IsBuildAwareAffliction(const std::string& name);
 
 double ScoreRoom(const SekhemaRoom& room, const WeightProfile& p,
                  const PlayerDefenses& d, const SekhemaResources& r);
 
-// The severity an AfflictionWeight stands for.
-Risk RiskFor(double afflictionWeight, bool hasAffliction);
+// The severity the affliction's weight stands for; None without an affliction.
+Risk AfflictionRisk(const std::string& name, const WeightProfile& p, const PlayerDefenses& d);
 
 } // namespace sekhema

@@ -1,6 +1,5 @@
 #include "WeightCalculator.h"
 #include <algorithm>
-#include <optional>
 
 namespace sekhema {
 
@@ -26,31 +25,26 @@ double RoomTypeWeight(const std::string& roomType, const WeightProfile& p) {
     return TableWeight(p.roomTypeWeights, roomType);
 }
 
-// The weight of a curse whose harm depends on the player's build; nullopt: the table's.
-// IsBuildAwareAffliction and MakeDefaultProfile name the same curses.
-static std::optional<double> DynamicAffliction(const std::string& name,
-                                                const PlayerDefenses& d) {
+std::optional<DefenceWeight> WeightFromDefences(const std::string& name, const PlayerDefenses& d) {
     const double K = 5000.0;
-    if (name == "Sharpened Arrowhead") return -K * ArmourRelevance(d);
-    if (name == "Iron Manacles")       return -K * EvasionRelevance(d);
-    if (name == "Shattered Shield")    return -K * EnergyShieldRelevance(d) * 0.5;
+    const bool ratings = d.armourKnown && d.evasionKnown;
+    if (name == "Sharpened Arrowhead") return DefenceWeight{ -K * ArmourRelevance(d), true, false, ratings };
+    if (name == "Iron Manacles")       return DefenceWeight{ -K * EvasionRelevance(d), true, false, ratings };
+    if (name == "Shattered Shield")    return DefenceWeight{ -K * EnergyShieldRelevance(d) * 0.5, false, true, d.vitalsKnown };
     if (name == "Corrosive Concoction")
-        return -K * (ArmourRelevance(d) + EvasionRelevance(d)) - K * EnergyShieldRelevance(d);
-    if (name == "Worn Sandals")        return d.hasQueenOfTheForest ? std::optional<double>(0.0)
-                                                                    : std::nullopt;
+        return DefenceWeight{ -K * (ArmourRelevance(d) + EvasionRelevance(d)) - K * EnergyShieldRelevance(d),
+                              true, true, ratings && d.vitalsKnown };
     return std::nullopt;
 }
 
+bool IsCancelledByQueenOfTheForest(const std::string& name) { return name == "Worn Sandals"; }
+
 double AfflictionWeight(const std::string& name, const WeightProfile& p, const PlayerDefenses& d) {
     if (name.empty()) return 0.0;
-    if (auto dyn = DynamicAffliction(name, d)) return *dyn;
-    return TableWeight(p.afflictionWeights, name);
-}
-
-bool IsBuildAwareAffliction(const std::string& name) {
-    return name == "Sharpened Arrowhead" || name == "Iron Manacles" ||
-           name == "Shattered Shield"    || name == "Corrosive Concoction" ||
-           name == "Worn Sandals";
+    if (d.hasQueenOfTheForest && IsCancelledByQueenOfTheForest(name)) return 0.0;
+    const double number = TableWeight(p.afflictionWeights, name);
+    const auto fromDefences = WeightFromDefences(name, d);
+    return fromDefences ? number + fromDefences->weight : number;
 }
 
 double RewardWeight(const std::string& reward, const WeightProfile& p, const SekhemaResources& r) {
@@ -72,8 +66,13 @@ double ScoreRoom(const SekhemaRoom& room, const WeightProfile& p,
     return s;
 }
 
-Risk RiskFor(double afflictionWeight, bool hasAffliction) {
-    if (!hasAffliction || afflictionWeight >= 0.0) return Risk::None;
+Risk AfflictionRisk(const std::string& name, const WeightProfile& p, const PlayerDefenses& d) {
+    if (name.empty()) return Risk::None;
+    const double afflictionWeight = AfflictionWeight(name, p, d);
+    if (afflictionWeight >= 0.0) {
+        const auto fromDefences = WeightFromDefences(name, d);
+        return fromDefences && !fromDefences->known ? Risk::Unknown : Risk::None;
+    }
     if (afflictionWeight <= -2000.0) return Risk::Severe;
     if (afflictionWeight <= -300.0)  return Risk::Moderate;
     return Risk::Minor;

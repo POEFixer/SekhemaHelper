@@ -6,6 +6,7 @@
 #include <imgui.h>
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <map>
 #include <string>
@@ -86,6 +87,14 @@ static std::vector<WeightRow> SortedRows(WeightMap& dict, NameOf nameOf, bool fi
     return rows;
 }
 
+static float NumberFieldWidth() { return ImGui::GetFontSize() * 4.5f; }
+
+// The space before the name in an affliction row: the number and the icon.
+static constexpr float kIconGap = 5.0f;
+static float AfflictionNameOffset() {
+    return NumberFieldWidth() + ImGui::GetStyle().ItemSpacing.x + ImGui::GetFrameHeight() + kIconGap;
+}
+
 static void DrawWeightColumn(const char* id, const char* title, WeightMap& dict, NameOf nameOf,
                              float width, float height) {
     ImGui::BeginChild(id, ImVec2(width, height), true);
@@ -94,7 +103,7 @@ static void DrawWeightColumn(const char* id, const char* title, WeightMap& dict,
     ImGui::PushID(id);
     for (auto& row : SortedRows(dict, nameOf, false)) {
         ImGui::PushID(row.entry->first.c_str());
-        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 4.5f);
+        ImGui::SetNextItemWidth(NumberFieldWidth());
         ImGui::DragFloat("##w", &row.entry->second, 25.0f, -kMaxWeight, kMaxWeight, "%.0f",
                          ImGuiSliderFlags_AlwaysClamp);
         ImGui::SameLine();
@@ -106,7 +115,84 @@ static void DrawWeightColumn(const char* id, const char* title, WeightMap& dict,
     ImGui::EndChild();
 }
 
-static void AfflictionTooltip(const AfflictionInfo& info, AfflictionIcons* icons) {
+// The computed weight and its explanation, told from what the user can set.
+static constexpr ImVec4 kComputed(0.45f, 0.75f, 1.0f, 1.0f);
+
+static std::string WeightText(double weight) { return Num("%ld", std::lround(weight)); }
+
+// A computed weight with a question mark when a defence behind it is not known.
+static std::string ComputedText(const DefenceWeight& computed) {
+    if (computed.known) return WeightText(computed.weight);
+    return computed.weight < 0.0 ? WeightText(computed.weight) + " ?" : std::string("?");
+}
+
+// What stands beside the name of a curse whose weight is not the number of its row; "" otherwise.
+static std::string WeightNote(const std::string& name, const PlayerDefenses* defenses) {
+    if (IsCancelledByQueenOfTheForest(name)) {
+        if (!defenses) return {};
+        if (!defenses->queenKnown) return I18n::Tr("profiles_auto_queen_unknown");
+        return defenses->hasQueenOfTheForest ? I18n::Tr("profiles_auto_queen") : "";
+    }
+    const auto computed = WeightFromDefences(name, defenses ? *defenses : PlayerDefenses{});
+    if (!computed) return {};
+    if (!defenses) return I18n::Tr("profiles_auto_no_trial");
+    return I18n::TrF("profiles_auto", { { "weight", ComputedText(*computed) } });
+}
+
+// The widest text of a list: its names, and the notes that can stand under them.
+static float WidestText(const WeightMap& dict, NameOf nameOf) {
+    float width = 0.0f;
+    for (const auto& kv : dict) width = (std::max)(width, ImGui::CalcTextSize(nameOf(kv.first).c_str()).x);
+    return width;
+}
+static float WidestNote(const WeightMap& dict, const PlayerDefenses* defenses) {
+    float width = 0.0f;
+    for (const auto& kv : dict) width = (std::max)(width, ImGui::CalcTextSize(WeightNote(kv.first, defenses).c_str()).x);
+    return width;
+}
+
+// The width of a list that cuts nothing. The search box does not change it.
+static float ListWidth(const char* title, float rowWidth) {
+    const ImGuiStyle& style = ImGui::GetStyle();
+    return std::ceil((std::max)(ImGui::CalcTextSize(title).x, rowWidth)) + style.WindowPadding.x * 2.0f + style.ScrollbarSize;
+}
+
+// How the number of the row and the computed weight make up the curse's weight.
+static void WeightRule(const std::string& name, float number, const PlayerDefenses* defenses) {
+    if (IsCancelledByQueenOfTheForest(name)) {
+        ImGui::Spacing();
+        ImGui::TextColored(kComputed, "%s", I18n::Tr("tooltip_worn_sandals"));
+        if (defenses && !defenses->queenKnown) ImGui::TextUnformatted(I18n::Tr("tooltip_queen_unknown"));
+        return;
+    }
+    const auto computed = WeightFromDefences(name, defenses ? *defenses : PlayerDefenses{});
+    if (!computed) return;
+    ImGui::Spacing();
+    ImGui::TextColored(kComputed, "%s", I18n::Tr("tooltip_build_aware"));
+    if (!defenses) {
+        ImGui::TextUnformatted(I18n::Tr("tooltip_weight_no_trial"));
+        return;
+    }
+    Show(I18n::TrF("tooltip_weight_sum", { { "computed", ComputedText(*computed) },
+        { "number", WeightText(number) }, { "total", WeightText(number + computed->weight) } }));
+    // Only the values of this curse: a "?" at another one would say nothing about its weight.
+    const auto value = [](int v, bool known) { return known ? Num("%d", v) : std::string("?"); };
+    const std::string armour = value(defenses->armour, defenses->armourKnown);
+    const std::string evasion = value(defenses->evasion, defenses->evasionKnown);
+    const std::string energyShield = value(defenses->energyShield, defenses->vitalsKnown);
+    const std::string life = value(defenses->life, defenses->vitalsKnown);
+    if (!computed->fromEnergyShieldLife)
+        Show(I18n::TrF("tooltip_defences_armour_evasion", { { "armour", armour }, { "evasion", evasion } }));
+    else if (!computed->fromArmourEvasion)
+        Show(I18n::TrF("tooltip_defences_energy_shield_life", { { "energy_shield", energyShield }, { "life", life } }));
+    else
+        Show(I18n::TrF("tooltip_defences_all", { { "armour", armour }, { "evasion", evasion },
+                                                 { "energy_shield", energyShield }, { "life", life } }));
+    if (!computed->known) ImGui::TextUnformatted(I18n::Tr("tooltip_defence_unknown"));
+}
+
+static void AfflictionTooltip(const AfflictionInfo& info, AfflictionIcons* icons, float number,
+                              const PlayerDefenses* defenses) {
     ImGui::BeginTooltip();
     ImTextureID tex = icons ? icons->Get(info.iconFile) : ImTextureID{};
     if (tex) {
@@ -123,39 +209,48 @@ static void AfflictionTooltip(const AfflictionInfo& info, AfflictionIcons* icons
     ImGui::Separator();
     ImGui::PushTextWrapPos(ImGui::GetCursorPos().x + ImGui::GetFontSize() * 24.0f);
     ImGui::TextUnformatted(AfflictionDescription(info).c_str());
-    if (IsBuildAwareAffliction(info.name)) {
-        ImGui::Spacing();
-        ImGui::TextColored(ImVec4(0.45f, 0.75f, 1.0f, 1.0f), "%s", I18n::Tr("tooltip_build_aware"));
-    }
+    WeightRule(info.name, number, defenses);
     ImGui::PopTextWrapPos();
     ImGui::EndTooltip();
 }
 
 // A row whose icon file is missing keeps an empty place for it.
-static void DrawAfflictionColumn(const char* id, const char* title, WeightMap& dict,
-                                 AfflictionIcons* icons, float width, float height) {
+static void DrawAfflictionColumn(const char* id, const char* title, WeightMap& dict, AfflictionIcons* icons,
+                                 const PlayerDefenses* defenses, float width, float height) {
     ImGui::BeginChild(id, ImVec2(width, height), true);
     ImGui::TextUnformatted(title);
     ImGui::Separator();
     ImGui::PushID(id);
     const float iconSz = ImGui::GetFrameHeight();
     for (auto& row : SortedRows(dict, &AfflictionName, true)) {
-        const AfflictionInfo* info = FindAffliction(row.entry->first.c_str());
-        ImGui::PushID(row.entry->first.c_str());
-        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 4.5f);
+        const std::string& name = row.entry->first;
+        const AfflictionInfo* info = FindAffliction(name.c_str());
+        ImGui::PushID(name.c_str());
+        const float rowX = ImGui::GetCursorPosX();
+        ImGui::SetNextItemWidth(NumberFieldWidth());
         ImGui::DragFloat("##w", &row.entry->second, 25.0f, -kMaxWeight, kMaxWeight, "%.0f",
                          ImGuiSliderFlags_AlwaysClamp);
+        const bool hasRule = IsCancelledByQueenOfTheForest(name) || WeightFromDefences(name, PlayerDefenses{});
+        bool hovered = hasRule && ImGui::IsItemHovered() && !ImGui::IsItemActive();
         ImGui::SameLine();
         ImTextureID tex = (icons && info) ? icons->Get(info->iconFile) : ImTextureID{};
         if (tex) ImGui::Image(tex, ImVec2(iconSz, iconSz));
         else     ImGui::Dummy(ImVec2(iconSz, iconSz));
-        bool hovered = ImGui::IsItemHovered();
-        ImGui::SameLine(0.0f, 5.0f);
+        hovered = hovered || ImGui::IsItemHovered();
+        ImGui::SameLine(0.0f, kIconGap);
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted(row.text.c_str());
         hovered = hovered || ImGui::IsItemHovered();
+        if (const std::string note = WeightNote(name, defenses); !note.empty()) {
+            const ImGuiStyle& style = ImGui::GetStyle();
+            SameLineIfFits(style.ItemSpacing.x, ImGui::CalcTextSize(note.c_str()).x);
+            // On a line of its own it stands under the name.
+            ImGui::SetCursorPosX((std::max)(ImGui::GetCursorPosX(), rowX + AfflictionNameOffset()));
+            ImGui::TextColored(kComputed, "%s", note.c_str());
+            hovered = hovered || ImGui::IsItemHovered();
+        }
         if (hovered) {
-            if (info) AfflictionTooltip(*info, icons);
+            if (info) AfflictionTooltip(*info, icons, row.entry->second, defenses);
             else      ImGui::SetTooltip("%s", row.text.c_str());
         }
         ImGui::PopID();
@@ -164,7 +259,7 @@ static void DrawAfflictionColumn(const char* id, const char* title, WeightMap& d
     ImGui::EndChild();
 }
 
-static void DrawProfilesTab(Settings& s, AfflictionIcons* icons) {
+static void DrawProfilesTab(Settings& s, AfflictionIcons* icons, const PlayerDefenses* defenses) {
     if (ImGui::BeginCombo(I18n::TrId("profiles_profile"), ProfileName(s.activeProfileName).c_str())) {
         for (auto& p : s.profiles) {
             const std::string label = ProfileName(p.name) + "###" + p.name;
@@ -184,14 +279,30 @@ static void DrawProfilesTab(Settings& s, AfflictionIcons* icons) {
     }
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14.0f);
     ImGui::InputTextWithHint("##search", I18n::Tr("profiles_search_hint"), s_search, sizeof(s_search));
-    float spacing = ImGui::GetStyle().ItemSpacing.x;
-    float colW = (ImGui::GetContentRegionAvail().x - spacing * 2.0f) / 3.0f;
+    // Side by side while every list keeps the width of its names, else the afflictions above the
+    // other two, else one above the other.
+    const float spacing = style.ItemSpacing.x;
+    const float avail = ImGui::GetContentRegionAvail().x;
+    const float nameOffset = NumberFieldWidth() + spacing;
+    float afflictionsW = ListWidth(I18n::Tr("profiles_afflictions"), AfflictionNameOffset() +
+        (std::max)(WidestText(prof->afflictionWeights, &AfflictionName), WidestNote(prof->afflictionWeights, defenses)));
+    float roomTypesW = ListWidth(I18n::Tr("profiles_room_types"), nameOffset + WidestText(prof->roomTypeWeights, &RoomTypeName));
+    float rewardsW = ListWidth(I18n::Tr("profiles_rewards"), nameOffset + WidestText(prof->rewardWeights, &RewardName));
+    const float spare = avail - afflictionsW - roomTypesW - rewardsW - spacing * 2.0f;
+    const float spareOfTwo = avail - roomTypesW - rewardsW - spacing;
+    if (spare >= 0.0f) {
+        afflictionsW += spare / 3.0f; roomTypesW += spare / 3.0f; rewardsW += spare / 3.0f;
+    } else if (spareOfTwo >= 0.0f) {
+        afflictionsW = avail; roomTypesW += spareOfTwo / 2.0f; rewardsW += spareOfTwo / 2.0f;
+    } else {
+        afflictionsW = roomTypesW = rewardsW = avail;
+    }
     const float colH = 320.0f;
-    DrawAfflictionColumn("##afflictions", I18n::Tr("profiles_afflictions"), prof->afflictionWeights, icons, colW, colH);
-    ImGui::SameLine();
-    DrawWeightColumn("##room_types", I18n::Tr("profiles_room_types"), prof->roomTypeWeights, &RoomTypeName, colW, colH);
-    ImGui::SameLine();
-    DrawWeightColumn("##rewards", I18n::Tr("profiles_rewards"), prof->rewardWeights, &RewardName, colW, colH);
+    DrawAfflictionColumn("##afflictions", I18n::Tr("profiles_afflictions"), prof->afflictionWeights, icons, defenses, afflictionsW, colH);
+    if (spare >= 0.0f) ImGui::SameLine();
+    DrawWeightColumn("##room_types", I18n::Tr("profiles_room_types"), prof->roomTypeWeights, &RoomTypeName, roomTypesW, colH);
+    if (spareOfTwo >= 0.0f) ImGui::SameLine();
+    DrawWeightColumn("##rewards", I18n::Tr("profiles_rewards"), prof->rewardWeights, &RewardName, rewardsW, colH);
     ImGui::Separator();
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 7.5f);
     ImGui::DragFloat(I18n::TrId("profiles_avoid_merchant"), &prof->avoidMerchantBelowWater,
@@ -296,10 +407,10 @@ static void DrawOverlaysTab(Settings& s) {
 }
 
 void DrawSettingsPanel(Settings& s, RunDatabase* db, HistoryUIState* hist,
-                       AfflictionIcons* icons, int64_t liveRunId) {
+                       AfflictionIcons* icons, int64_t liveRunId, const PlayerDefenses* defenses) {
     if (ImGui::BeginTabBar("sekhema_settings")) {
         if (ImGui::BeginTabItem(I18n::TrId("tab_display")))  { DrawDisplayTab(s);  ImGui::EndTabItem(); }
-        if (ImGui::BeginTabItem(I18n::TrId("tab_profiles"))) { DrawProfilesTab(s, icons); ImGui::EndTabItem(); }
+        if (ImGui::BeginTabItem(I18n::TrId("tab_profiles"))) { DrawProfilesTab(s, icons, defenses); ImGui::EndTabItem(); }
         if (ImGui::BeginTabItem(I18n::TrId("tab_overlays"))) { DrawOverlaysTab(s); ImGui::EndTabItem(); }
         if (db && hist && ImGui::BeginTabItem(I18n::TrId("tab_history"))) { DrawHistoryTab(*db, *hist, liveRunId); ImGui::EndTabItem(); }
         ImGui::EndTabBar();

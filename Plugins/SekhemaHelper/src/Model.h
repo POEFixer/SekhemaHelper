@@ -9,7 +9,8 @@ namespace sekhema {
 // room-count alone (1e6 per extra room) and the configured weights stop mattering.
 inline constexpr double kRoomScoreBase = 1000000.0;
 
-enum class Risk { None, Minor, Moderate, Severe };
+// Unknown: a defence its weight is computed from is not known, and nothing else makes it harmful.
+enum class Risk { None, Minor, Moderate, Severe, Unknown };
 
 struct SekhemaRoom {
     std::string roomType;     // "Hourglass","Chalice","Escape","Ritual","Gauntlet","Boss",""
@@ -68,9 +69,13 @@ struct SekhemaResources {
     bool  valid = false;
 };
 
+// The maximum values, life and energy shield before reservation. A value that is not known is 0.
 struct PlayerDefenses {
     int  armour = 0, evasion = 0, energyShield = 0, life = 0;
     bool hasQueenOfTheForest = false;
+
+    bool vitalsKnown = false;   // life and energy shield
+    bool armourKnown = false, evasionKnown = false, queenKnown = false;
 };
 
 } // namespace sekhema

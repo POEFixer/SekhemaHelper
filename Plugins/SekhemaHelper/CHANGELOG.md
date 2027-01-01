@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.0
+
+- Your armour, evasion, energy shield, life and the body armour Queen of the Forest are read for every character now. For some characters, or with one of the two weapon sets, the plugin missed some of them and counted them as 0. Sharpened Arrowhead, Iron Manacles, Shattered Shield and Corrosive Concoction then looked harmless or got a wrong weight, and the route could lead through an affliction that takes your main defence.
+- The number on Profiles now works for Sharpened Arrowhead, Iron Manacles, Shattered Shield and Corrosive Concoction: it is added to the weight the plugin computes from your defences. Before, it had no effect. If you never changed these numbers, they are 0 and the weight stays as computed.
+- Profiles shows the computed weight of these four beside the name, and the tooltip shows the defences it comes from. After a change of character they are shown again once that character has been in a Trial. Worn Sandals says that it weighs 0 while you wear Queen of the Forest.
+- If the plugin cannot read one of these values, for example after a game update, it no longer counts it as 0 in silence: Profiles shows "?", the mark on the trial map is grey where it would be green, and the log says it once.
+- Names on Profiles are no longer cut off in a narrow window: the lists move below each other.
+
 ## 1.0.9
 
 - Built with the plugin SDK headers of POEFixer 438. Nothing changes in what the plugin does.

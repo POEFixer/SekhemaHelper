@@ -15,6 +15,7 @@
 #include "SekhemaModel.h"
 #include "ResourceReader.h"
 #include "PlayerStats.h"
+#include "WeightCalculator.h"
 #include "DashboardUI.h"
 #include "MapOverlay.h"
 #include "EntityScanner.h"
@@ -32,10 +33,12 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <string>
 #include <thread>
@@ -99,6 +102,7 @@ struct TickSnapshot {
     bool     trialAbsent = false;
     SekhemaFloor     floor;
     SekhemaResources res;
+    PlayerDefenses   defenses;  // read with `floor` only
     TrialEntities    ents;      // region-filtered
     CrystalRoute     route;
     uintptr_t panel = 0;
@@ -155,9 +159,10 @@ public:
         // A separate menu window draws the settings in its own ImGui context.
         if (ctx()->ImGuiContext)
             ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
+        ForgetOtherCharacter();
         std::lock_guard<std::mutex> lk(m_settingsMutex);   // worker copies the profile
         m_icons.SetSources(ctx()->D3DDevice, DirectoryPath());
-        DrawSettingsPanel(m_settings, &m_db, &m_hist, &m_icons, m_runId);
+        DrawSettingsPanel(m_settings, &m_db, &m_hist, &m_icons, m_runId, m_defenses ? &*m_defenses : nullptr);
     }
     void SaveSettings() override {
         std::lock_guard<std::mutex> lk(m_settingsMutex);   // an unreadable file may be read now
@@ -201,6 +206,10 @@ public:
             m_ents  = m_view.ents;
             m_route = m_view.route;
             m_panel = m_view.panel;
+            if (m_floor.structurePresent) {
+                m_defenses = m_view.defenses;
+                if (!m_view.charName.empty()) m_defensesOf = m_view.charName;
+            }
             TickRunTracker(m_view, nowMs);
         }
 
@@ -262,6 +271,8 @@ private:
     TrialClock       m_clock;
     SekhemaFloor     m_floor;
     SekhemaResources m_res;
+    std::optional<PlayerDefenses> m_defenses;   // of the last Trial read, kept after it for the Profiles tab
+    std::string      m_defensesOf;              // the character they belong to
     TrialEntities    m_ents;
     CrystalRoute     m_route;
     uintptr_t        m_panel = 0;
@@ -292,6 +303,9 @@ private:
     static constexpr int kSearchAfterAttempts = 6;
 
     ResourceBarMemo m_resourceBar;
+    DefenseMemory m_defenseMemory;
+    uint64_t m_defenseMissingSinceMs = 0;   // 0: every defence is known
+    bool     m_defenseMissingTold = false;  // once in the log
 
     std::vector<GridPoint> m_exitPedestals;
     uint64_t m_pedestalsForArea = ~0ull;
@@ -328,6 +342,9 @@ private:
         m_lastAreaChange = ~0ull;
         m_areaIdCache.clear();
         m_areaFloorCache = 0;
+        m_defenseMemory = DefenseMemory{};
+        m_defenseMissingSinceMs = 0;
+        m_defenseMissingTold = false;
         ResetDiscovery();
     }
 
@@ -374,6 +391,7 @@ private:
             m_lastAreaChange = ac;
             m_areaIdCache.clear();
             m_areaFloorCache = 0;
+            m_defenseMissingSinceMs = 0;
             ResetDiscovery();
         }
         snap.areaChangeCounter = m_lastAreaChange;
@@ -398,7 +416,7 @@ private:
         // the search found no panel. Never in a trial zone: a panel that cannot be read for a
         // while there must not end the run.
         snap.trialAbsent = !snap.floor.structurePresent && (InOtherZone() || m_noTrialThisArea);
-        if (dbgDetect) LogDetect(diag, snap);
+        if (dbgDetect && !snap.floor.structurePresent) LogDetect(diag, snap, nullptr);
         if (!snap.floor.structurePresent && snap.floorNumArea == 0) return;
 
         // In a trial one host snapshot serves the pause flag, the player, the area level and the
@@ -420,8 +438,12 @@ private:
 
         snap.res = ReadResources(ctx(), m_resourceBar, GetTickCount64());
         const PluginSDK::Entity& pl = game.Player;
+        const uint64_t readMs = GetTickCount64();
+        snap.defenses = m_defenseMemory.Update(ReadDefenses(ctx(), pl), readMs);
+        TellMissingDefenses(snap.defenses, readMs);
         if (haveProf && snap.floor.valid)   // best-path/risk advice needs known room content
-            Evaluate(snap.floor, prof, ReadDefenses(ctx(), pl), snap.res);
+            Evaluate(snap.floor, prof, snap.defenses, snap.res);
+        if (dbgDetect) LogDetect(diag, snap, haveProf ? &prof : nullptr);
 
         snap.pgx = static_cast<int>(pl.GridPositionX);
         snap.pgy = static_cast<int>(pl.GridPositionY);
@@ -670,6 +692,14 @@ private:
         for (const auto& ev : events) ApplyTrackerEvent(ev);
     }
 
+    // The values kept after a Trial belong to one character: another one's would give wrong weights
+    // on the Profiles tab. Only the name is needed: the filter leaves (almost) every entity out of the copy.
+    void ForgetOtherCharacter() {
+        if (!m_defenses || m_floor.structurePresent) return;
+        const std::string name = WideToUtf8(ctx()->Game.GetSnapshot(PluginSDK::EntityType::DeliriumSpawner).Player.PlayerName);
+        if (!name.empty() && name != m_defensesOf) m_defenses.reset();
+    }
+
     // The plugin is being turned off: the open run ends as leaving the trial ends it, and
     // nothing of this session is left for the next one (the plugin object lives on).
     void EndRecording() {
@@ -682,6 +712,7 @@ private:
         m_lastConsumedSeq = m_snap.seq;
         m_floor = SekhemaFloor{};
         m_res = SekhemaResources{};
+        m_defenses.reset();
         m_ents = TrialEntities{};
         m_route = CrystalRoute{};
         m_panel = 0;
@@ -788,7 +819,51 @@ private:
         return structural;
     }
 
-    void LogDetect(const DetectDiag& d, const TickSnapshot& snap) {
+    // A value that stays unread for a while counts as 0, and the weights computed from it are wrong.
+    void TellMissingDefenses(const PlayerDefenses& d, uint64_t nowMs) {
+        std::string missing;
+        const auto add = [&missing](bool known, const char* what) {
+            if (!known) missing += (missing.empty() ? "" : ", ") + std::string(what);
+        };
+        add(d.vitalsKnown, "life and energy shield");
+        add(d.armourKnown, "armour");
+        add(d.evasionKnown, "evasion");
+        add(d.queenKnown, "whether you wear Queen of the Forest");
+        if (missing.empty()) { m_defenseMissingSinceMs = 0; return; }
+        if (!m_defenseMissingSinceMs) m_defenseMissingSinceMs = nowMs;
+        if (m_defenseMissingTold || nowMs - m_defenseMissingSinceMs < DefenseMemory::kHoldMs) return;
+        m_defenseMissingTold = true;
+        ctx()->Log.Warn(("SekhemaHelper: could not read these values of your character: " + missing +
+                         ". They count as 0 (or not worn), so the computed weights marked with \"?\" on the Profiles tab "
+                         "can be wrong. This mostly happens after a game update: update the plugin in the Plugin Manager. "
+                         "Until then correct these weights with your own numbers on the Profiles tab.").c_str());
+    }
+
+    // The defences and what the four curses that take them away weigh: the computed part, then the
+    // number on the Profiles tab. "?": not known.
+    static std::string DefenseDiag(const PlayerDefenses& d, const WeightProfile* profile) {
+        const auto value = [](int v, bool known) { return known ? std::to_string(v) : std::string("?"); };
+        std::string out = " life=" + value(d.life, d.vitalsKnown) + " es=" + value(d.energyShield, d.vitalsKnown) +
+                          " armour=" + value(d.armour, d.armourKnown) + " evasion=" + value(d.evasion, d.evasionKnown) +
+                          " queen=" + value(d.hasQueenOfTheForest ? 1 : 0, d.queenKnown);
+        if (!profile) return out;
+        out += " weights=[";
+        const char* sep = "";
+        for (const char* name : { "Sharpened Arrowhead", "Iron Manacles", "Shattered Shield", "Corrosive Concoction" }) {
+            const auto computed = WeightFromDefences(name, d);
+            const auto number = profile->afflictionWeights.find(name);
+            char buf[96];
+            snprintf(buf, sizeof(buf), "%s%s %ld%s%+.0f", sep, name, computed ? std::lround(computed->weight) : 0L,
+                     computed && computed->known ? "" : "?",
+                     number == profile->afflictionWeights.end() ? 0.0f : number->second);
+            out += buf;
+            sep = ", ";
+        }
+        return out + "]";
+    }
+
+    // `profile`: null when no floor or no profile was read, and no weights then.
+    void LogDetect(const DetectDiag& d, const TickSnapshot& snap, const WeightProfile* profile) {
         // Counted by kind: only room types carry the tileset, the floor number's fallback.
         int types = 0, affl = 0, rew = 0;
         for (const auto& L : snap.floor.layers)
@@ -809,6 +884,9 @@ private:
         fold(static_cast<uint64_t>(snap.floorNumArea));
         fold(d.accepted ? 1u : 0u); fold(d.viaCached ? 1u : 0u);
         fold(m_noTrialThisArea ? 1u : 0u); fold(snap.areaChangeCounter);
+        // Whether the defences are known, not their values: those change all the time.
+        fold(snap.defenses.vitalsKnown ? 1u : 0u); fold(snap.defenses.armourKnown ? 1u : 0u);
+        fold(snap.defenses.evasionKnown ? 1u : 0u); fold(snap.defenses.queenKnown ? 1u : 0u);
         // On a change, and every 3 s without one: an unchanged state (classified stuck at 0
         // through the whole first room) must not look like a log that stopped.
         const bool changed   = (sig != m_lastDetectSig);
@@ -840,7 +918,9 @@ private:
             snap.floor.floorTileset.c_str(), fnum, types, affl, rew,
             d.accepted ? 1 : 0, d.viaCached ? 1 : 0,
             m_noTrialThisArea ? 1 : 0, m_discoverAttempts, shape);
-        ctx()->Log.Info(buf);
+        std::string line = buf;
+        if (snap.floor.structurePresent) line += DefenseDiag(snap.defenses, profile);
+        ctx()->Log.Info(line.c_str());
     }
 
     // Resolve the trial panel: the host's own panel (told by what it is; 0 under a controller or
@@ -924,6 +1004,6 @@ extern "C" PLUGIN_API void               DestroyPlugin(PluginSDK::Plugin* p) { d
 POEFIXER_PLUGIN_INFO(
     "SekhemaHelper",
     "Sekhema Helper",
-    "1.0.9",
+    "1.1.0",
     "POEFixer",
     "Trial of the Sekhemas helper: scores every room, recommends the best route to the boss and marks it on the in-game map.")

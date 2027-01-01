@@ -9,8 +9,7 @@ void Evaluate(SekhemaFloor& floor, const WeightProfile& profile,
     for (auto& layer : floor.layers) {
         for (auto& room : layer) {
             room.score = ScoreRoom(room, profile, defenses, resources);
-            double aw  = AfflictionWeight(room.affliction, profile, defenses);
-            room.risk  = RiskFor(aw, !room.affliction.empty());
+            room.risk  = AfflictionRisk(room.affliction, profile, defenses);
         }
     }
     ComputeBestPath(floor);

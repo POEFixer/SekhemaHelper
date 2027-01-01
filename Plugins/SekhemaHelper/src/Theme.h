@@ -6,7 +6,7 @@ namespace sekhema {
 
 struct Theme {
     ImU32 accent, accentDim, surfaceAlt, text, textDim;
-    ImU32 riskNone, riskMinor, riskModerate, riskSevere, good;
+    ImU32 riskNone, riskMinor, riskModerate, riskSevere, riskUnknown, good;
 };
 
 inline ImU32 MixU32(const ImVec4& a, const ImVec4& b, float t) {
@@ -30,6 +30,7 @@ inline Theme MakeTheme() {
     t.riskMinor    = IM_COL32(170, 210, 110, 255);
     t.riskModerate = IM_COL32(235, 180,  70, 255);
     t.riskSevere   = IM_COL32(225,  85,  85, 255);
+    t.riskUnknown  = IM_COL32(150, 150, 155, 255);
     t.good         = IM_COL32(120, 200, 120, 255);
     return t;
 }
@@ -39,6 +40,7 @@ inline ImU32 RiskColor(const Theme& t, Risk r) {
         case Risk::Severe:   return t.riskSevere;
         case Risk::Moderate: return t.riskModerate;
         case Risk::Minor:    return t.riskMinor;
+        case Risk::Unknown:  return t.riskUnknown;
         default:             return t.riskNone;
     }
 }
